@@ -4,7 +4,7 @@ import { withRetry } from "@/lib/openai-client";
 
 let client: GoogleGenAI | null = null;
 
-const BUCKY_TRANSCRIPTION_VOCABULARY = [
+export const BUCKY_TRANSCRIPTION_VOCABULARY = [
   "Breadloaf Hill",
   "Bucky",
   "Ripton",
@@ -20,7 +20,7 @@ const BUCKY_TRANSCRIPTION_VOCABULARY = [
   "Woods Cabin",
 ];
 
-function getGeminiClient(): GoogleGenAI {
+export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GOOGLE_AI_API_KEY;
   if (!apiKey) throw new Error("GOOGLE_AI_API_KEY is not configured");
   if (!client) client = new GoogleGenAI({ apiKey });

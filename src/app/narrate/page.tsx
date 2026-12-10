@@ -1,5 +1,6 @@
 "use client";
 
+import { LiveTranscriptPreview } from "@/components/voice/live-transcript-preview";
 import Link from "next/link";
 import { useState } from "react";
 import { Loader2, Mic, Plus, RotateCcw, Square, Trash2 } from "lucide-react";
@@ -174,6 +175,7 @@ export default function NarratePage() {
                 <div className="font-mono text-sm uppercase tracking-[0.18em] text-red-700">
                   Recording {formatRecordingClock(recorder.seconds)}
                 </div>
+                <LiveTranscriptPreview text={recorder.liveTranscript} status={recorder.liveStatus} />
                 {recorder.seconds >= RECORDING_WARN_SECONDS && (
                   <p className="mt-3 text-sm text-amber-800">Wrap up soon so the recording stays within the transcription limit.</p>
                 )}
