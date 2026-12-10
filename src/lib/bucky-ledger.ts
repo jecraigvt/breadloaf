@@ -28,6 +28,14 @@ export interface ToolAuditMetadata {
 
 const REVERSIBLE_ACTIONS = new Set(["set_document_category", "update_position", "background_document_analysis"]);
 
+const READ_ONLY_TOOLS = new Set([
+  "get_background_work_status",
+  "search_archive",
+  "read_document",
+  "lookup_property_records",
+  "lookup_visits",
+]);
+
 export function isUndoSupportedAction(actionType: string): boolean {
   return REVERSIBLE_ACTIONS.has(actionType);
 }
@@ -114,7 +122,7 @@ export function buildLedgerInput(
   result: Record<string, unknown>,
   initiatedBy?: string
 ): LedgerInput | null {
-  if (result.success !== true) return null;
+  if (READ_ONLY_TOOLS.has(toolName) || result.success !== true) return null;
 
   const audit = result._audit as ToolAuditMetadata | undefined;
   const publicResult = stripToolAuditMetadata(result);

@@ -64,6 +64,7 @@ export default function AssistantPage() {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const entryHandledRef = useRef(false);
+  const historyGuardRef = useRef(false);
   const sendingRef = useRef(false);
   const followReplyRef = useRef(true);
   const [showLatest, setShowLatest] = useState(false);
@@ -122,6 +123,21 @@ export default function AssistantPage() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    fetch("/api/assistant/history", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { messages?: Message[] } | null) => {
+        if (!cancelled && !historyGuardRef.current && Array.isArray(data?.messages) && data.messages.length > 0) {
+          setMessages(data.messages);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     fetch("/api/bucky/questions?status=open")
       .then((response) => response.ok ? response.json() : [])
       .then((questions: unknown[]) => setQuestionCount(questions.length))
@@ -132,6 +148,7 @@ export default function AssistantPage() {
     const files = options?.files ?? attachments;
     const typedText = options?.text ?? input;
     if ((!typedText.trim() && files.length === 0) || sendingRef.current) return;
+    historyGuardRef.current = true;
     sendingRef.current = true;
     followReplyRef.current = true;
     setShowLatest(false);
@@ -265,10 +282,12 @@ export default function AssistantPage() {
 
   const clearChat = () => {
     if (sendingRef.current || recorder.recording || recorder.starting) return;
+    historyGuardRef.current = true;
     setMessages([]);
     setCopiedMessage(null);
     followReplyRef.current = true;
     setShowLatest(false);
+    void fetch("/api/assistant/history", { method: "DELETE" }).catch(() => {});
     inputRef.current?.focus();
   };
 

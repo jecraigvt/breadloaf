@@ -1,10 +1,16 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import {
   chatWithAssistant,
   transcribeMediaBuffer,
   triageTextDocument,
   type AssistantVoiceRecording,
 } from "@/lib/ai";
+import {
+  appendChatExchange,
+  BUCKY_CHAT_COOKIE,
+  BUCKY_CHAT_COOKIE_MAX_AGE,
+  resolveChatSessionKey,
+} from "@/lib/bucky-chat-session";
 import { getCurrentActor } from "@/lib/actor";
 import { lockVerifiedActorForAccessChange } from "@/lib/access-policy";
 import { recordBuckyLedgerEntry } from "@/lib/bucky-ledger";
@@ -258,9 +264,35 @@ Respond to what the person said and take any appropriate native action. Do not c
       { actor, ...(actor?.verified ? { authorizeFamilyChange: (tx) => lockVerifiedActorForAccessChange(tx, request, actor) } : {}),
         ...(maintenanceVoiceRecordings.length ? { voiceRecordings: maintenanceVoiceRecordings } : {}) }
     );
-    return new Response(responseText, {
+    const session = resolveChatSessionKey({
+      actor,
+      existingCookieToken: request.cookies.get(BUCKY_CHAT_COOKIE)?.value,
+      createIfMissing: true,
+    });
+    if (session.sessionId && responseText.trim()) {
+      try {
+        await appendChatExchange(
+          session.sessionId,
+          messages[messages.length - 1].content,
+          responseText
+        );
+      } catch (persistError) {
+        console.error("Failed to persist Bucky chat history:", persistError);
+      }
+    }
+    const response = new NextResponse(responseText, {
       headers: { "Content-Type": "text/plain; charset=utf-8" },
     });
+    if (session.setCookieToken) {
+      response.cookies.set(BUCKY_CHAT_COOKIE, session.setCookieToken, {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: process.env.NODE_ENV === "production",
+        path: "/",
+        maxAge: BUCKY_CHAT_COOKIE_MAX_AGE,
+      });
+    }
+    return response;
   } catch (error) {
     console.error("Assistant error:", error);
 

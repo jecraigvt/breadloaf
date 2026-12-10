@@ -52,6 +52,11 @@ import { filterScopedDerivedRows } from "@/lib/derived-source-access";
 import { maintenanceInputSchema, MAINTENANCE_CATEGORIES, propertyTodayDateKey } from "@/lib/maintenance-contract";
 import { expenseInputSchema } from "@/lib/expense-ledger";
 import { validateStayInput, StayInputError } from "@/lib/stay-input";
+import {
+  BUCKY_READ_TOOL_DECLARATIONS,
+  executeBuckyReadTool,
+  isBuckyReadTool,
+} from "@/lib/bucky-read-tools";
 
 export { MODELS } from "@/lib/ai-models";
 
@@ -1096,6 +1101,7 @@ const assistantToolDeclarations: Array<{
           required: ["personName", "position", "effectiveDate", "sourceType", "source"],
         },
       },
+      ...BUCKY_READ_TOOL_DECLARATIONS,
 ];
 
 const assistantTools: OpenAI.Responses.Tool[] = assistantToolDeclarations.filter((tool) => tool.name !== "add_pantry_item").map((tool) => ({
@@ -1141,6 +1147,9 @@ export async function executeToolFunction(
   username?: string,
   toolContext?: AssistantToolContext
 ): Promise<Record<string, unknown>> {
+  if (isBuckyReadTool(name)) {
+    return executeBuckyReadTool(name, args);
+  }
   switch (name) {
     case "queue_background_work":
       return queueAssistantBackgroundWork(args, toolContext?.actor ?? null);
@@ -1821,7 +1830,8 @@ The property is owned by an S-Corp with four equal shareholders: Tom Craig, Jim 
 
 WHAT YOU CAN DO:
 
-1. ANSWER QUESTIONS about the property:
+1. ANSWER QUESTIONS & LOOK UP RECORDS using your read tools:
+   - Your pre-loaded context is bounded. Whenever someone asks about a specific document, scanned page, historical stay, expense year, asset, maintenance item, or family member not fully shown above, call search_archive, read_document, lookup_property_records, or lookup_visits before answering or saying you do not have it.
    - Visit calendar: "Who's coming next month?", "When is the next visit?", "Which rooms are available July 4th weekend?"
    - Room assignments: Suggest rooms based on group size, bed types, and availability
    - Documents: Search the archive for tax records, insurance policies, deeds, contracts, etc.

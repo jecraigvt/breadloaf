@@ -17,6 +17,21 @@ test("does not log failed tool calls", () => {
   assert.equal(buildLedgerInput("future_tool", {}, { success: false }), null);
 });
 
+test("does not log read-only lookup tools even when success is true", () => {
+  assert.equal(
+    buildLedgerInput("search_archive", { query: "roof" }, { success: true, documents: [] }, "Tom Craig"),
+    null
+  );
+  assert.equal(
+    buildLedgerInput("read_document", { documentId: "doc-1" }, { success: true, found: true }, "Tom Craig"),
+    null
+  );
+  assert.equal(
+    buildLedgerInput("get_background_work_status", {}, { success: true, jobs: [] }, "Tom Craig"),
+    null
+  );
+});
+
 test("only advertises undo for actions with implemented handlers", () => {
   assert.equal(isUndoSupportedAction("background_document_analysis"), true);
   const unsupported = buildLedgerInput("save_asset", {}, {
