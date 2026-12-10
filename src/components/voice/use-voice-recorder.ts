@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { startLiveTranscription, type LiveTranscriptStatus } from "./live-transcription";
 
 // Safari records AAC in MP4; keep it first. Chrome and Android use WebM.
 export const RECORDING_MIME_TYPES = [
@@ -32,6 +33,10 @@ export function useVoiceRecorder(options: VoiceRecorderOptions) {
   const [starting, setStarting] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [liveTranscript, setLiveTranscript] = useState("");
+  const [liveStatus, setLiveStatus] = useState<LiveTranscriptStatus>("connecting");
+  const closeLiveRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
@@ -49,6 +54,8 @@ export function useVoiceRecorder(options: VoiceRecorderOptions) {
   const release = useCallback(() => {
     if (timerRef.current) clearInterval(timerRef.current);
     timerRef.current = null;
+    closeLiveRef.current?.();
+    closeLiveRef.current = null;
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     recorderRef.current = null;
@@ -63,12 +70,18 @@ export function useVoiceRecorder(options: VoiceRecorderOptions) {
     startingRef.current = true;
     setStarting(true);
     setError(null);
+    setLiveTranscript("");
+    setLiveStatus("connecting");
 
     try {
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
         throw new Error("This browser does not support audio recording.");
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return false;
+      }
       streamRef.current = stream;
       const mimeType = RECORDING_MIME_TYPES.find((type) =>
         MediaRecorder.isTypeSupported(type)
@@ -96,6 +109,10 @@ export function useVoiceRecorder(options: VoiceRecorderOptions) {
       };
 
       recorder.start(1000);
+      closeLiveRef.current = startLiveTranscription(stream, ({ text, status }) => {
+        setLiveTranscript(text);
+        setLiveStatus(status);
+      });
       startingRef.current = false;
       setStarting(false);
       setRecording(true);
@@ -115,14 +132,27 @@ export function useVoiceRecorder(options: VoiceRecorderOptions) {
 
   const stopRecording = useCallback((discard = false) => {
     discardRef.current = discard;
+    closeLiveRef.current?.();
+    closeLiveRef.current = null;
     const recorder = recorderRef.current;
     if (recorder && recorder.state !== "inactive") recorder.stop();
     else release();
   }, [release]);
 
-  useEffect(() => () => {
-    if (timerRef.current) clearInterval(timerRef.current);
-    streamRef.current?.getTracks().forEach((track) => track.stop());
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (recorderRef.current) {
+        recorderRef.current.onstop = null;
+        recorderRef.current.ondataavailable = null;
+      }
+      if (timerRef.current) clearInterval(timerRef.current);
+      closeLiveRef.current?.();
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      recorderRef.current = null;
+      startingRef.current = false;
+    };
   }, []);
 
   return {
@@ -130,6 +160,8 @@ export function useVoiceRecorder(options: VoiceRecorderOptions) {
     starting,
     seconds,
     error,
+    liveTranscript,
+    liveStatus,
     clearError: () => setError(null),
     startRecording,
     stopRecording,

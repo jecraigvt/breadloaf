@@ -4,6 +4,7 @@ export const MODELS = {
   flash: "gpt-5.6-luna",
   pro: "gpt-5.6-terra",
   embedding: "text-embedding-3-small",
-  transcription: "gemini-3.5-transcribe",
+  transcription: "gemini-transcribe-1",
+  liveTranscription: "gemini-transcribe-live-1",
   videoTranscription: "gpt-4o-mini-transcribe",
 } as const;

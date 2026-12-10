@@ -1,5 +1,6 @@
 "use client";
 
+import { LiveTranscriptPreview } from "@/components/voice/live-transcript-preview";
 import { useState, useRef, useEffect } from "react";
 import Link from "next/link";
 import { Header } from "@/components/layout/header";
@@ -499,6 +500,7 @@ export default function AssistantPage() {
                 <Square size={12} fill="currentColor" />
                 Stop
               </button>
+              <LiveTranscriptPreview text={recorder.liveTranscript} status={recorder.liveStatus} />
             </div>
           )}
           {attachments.length > 0 && (
