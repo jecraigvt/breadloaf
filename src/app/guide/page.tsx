@@ -191,12 +191,6 @@ const entries: GuideEntry[] = [
     address: "9 Washington St, Middlebury, VT 05753",
     phone: "(802) 388-7276",
   },
-  {
-    name: "Family favorite — add yours!",
-    category: "restaurants",
-    description: "Discovered a great spot? Share it with the family!",
-    placeholder: true,
-  },
 
   // Activities
   {

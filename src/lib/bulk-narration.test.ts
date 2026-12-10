@@ -44,4 +44,19 @@ test("the commit contract rejects blank required fields and preserves stable pro
 
   assert.equal(invalid.success, false);
   assert.equal(narrationSourceId("capture-123", "item-1"), "capture-123:item-1");
+
+  const withAudio = BulkNarrationCommitSchema.safeParse({
+    captureId: "capture-123",
+    filePath: "/uploads/abc123.webm",
+    items: [{
+      clientId: "item-1",
+      type: "semantic",
+      topic: "Box of Bestor family photographs",
+      subject: null,
+      location: "Attic",
+      scope: "property",
+      content: "Stored on shelf 3.",
+    }],
+  });
+  assert.equal(withAudio.success, true);
 });

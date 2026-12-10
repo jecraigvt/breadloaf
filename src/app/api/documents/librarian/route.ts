@@ -35,7 +35,7 @@ export async function POST(request: NextRequest) {
     const msg = String(error);
     if (msg.includes("429") || msg.toLowerCase().includes("quota")) {
       return NextResponse.json(
-        { error: "The AI's daily free-tier quota is used up — upgrade the Gemini API key to pay-as-you-go, or try again tomorrow." },
+        { error: "The AI filing service is temporarily rate-limited — wait a minute and try again." },
         { status: 429 }
       );
     }

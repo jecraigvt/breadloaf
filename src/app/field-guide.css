@@ -115,6 +115,13 @@ button,a,input,select,textarea{touch-action:manipulation}
 .fg-small-tiles .lbl{display:flex;justify-content:space-between;align-items:center}
 .fg-small-tiles .big{font-family:var(--serif);font-size:29px;font-weight:400}
 .fg-small-tiles .tile-text>svg{align-self:flex-end;margin-top:auto}
+.fg-activity-section{padding-top:12px}
+.fg-activity-list{display:grid;gap:12px}
+.fg-activity-card{display:flex;flex-direction:column;gap:8px;padding:18px;background:var(--card);border:1px solid var(--rule);border-radius:3px;min-width:0;transition:border-color .15s ease,background-color .15s ease}
+.fg-activity-card:hover{border-color:var(--pine);background:var(--paper)}
+.fg-activity-card .eyebrow{font-size:9px;letter-spacing:.1em}
+.fg-activity-title{font-family:var(--serif);font-size:23px;font-weight:400;line-height:1.18;color:var(--ink);overflow-wrap:anywhere}
+.fg-activity-meta{font-family:var(--mono);font-size:10px;letter-spacing:.06em;color:var(--muted);margin-top:auto}
 .fg-board-section{padding-top:20px}
 .fg-board-notes{display:grid;gap:16px}
 .fg-board-notes .note{grid-template-columns:32px minmax(0,1fr);border:1px solid var(--rule);background:var(--card);padding:22px 18px;border-radius:3px}
@@ -141,7 +148,7 @@ button,a,input,select,textarea{touch-action:manipulation}
  .fg-masthead,.fg-hero-copy{min-height:385px}.fg-hero-copy h1{font-size:74px;max-width:12ch}
  .fg-hero-caption{font-size:15px}.fg-masthead .photo-stack .fg-house-photo{transform:scale(1.1)}
  .fg-colophon{padding-block:20px;gap:24px}.fg-colophon .v{font-size:22px}
- .fg-photo-tile .img{height:230px}.fg-board-notes{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .fg-photo-tile .img{height:230px}.fg-activity-list{grid-template-columns:repeat(2,minmax(0,1fr))}.fg-board-notes{grid-template-columns:repeat(2,minmax(0,1fr))}
  .fg-board-notes>.fg-empty-board{grid-column:1/-1}
  .nav-bottom{padding-inline:15%}.identity-chrome{padding-inline:36px}
  .fg-directory-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}

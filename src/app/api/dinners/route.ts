@@ -1,15 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { dinnerCutoffDate, normalizeDinnerDate } from "@/lib/dinner-dates";
 
 export async function GET() {
   try {
-    // Return dinners from today onward, ordered by date
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const cutoff = dinnerCutoffDate();
 
     const dinners = await prisma.dinnerSignup.findMany({
       where: {
-        date: { gte: today },
+        date: { gte: cutoff },
       },
       orderBy: { date: "asc" },
     });
@@ -35,8 +34,15 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const dinnerDate = new Date(date);
-    dinnerDate.setHours(18, 0, 0, 0);
+    let dinnerDate: Date;
+    try {
+      dinnerDate = normalizeDinnerDate(date);
+    } catch {
+      return NextResponse.json(
+        { error: "Use a valid dinner date" },
+        { status: 400 }
+      );
+    }
 
     const dinner = await prisma.dinnerSignup.create({
       data: {

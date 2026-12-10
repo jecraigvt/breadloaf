@@ -13,7 +13,10 @@
   min-width: 0;
 }
 .fg-archive-body { max-width: 1120px; margin: 0 auto; padding: 20px 22px 48px; }
-.fg-archive-topline { display: flex; align-items: center; justify-content: space-between; gap: 10px 22px; flex-wrap: wrap; margin-bottom: 22px; }
+.fg-archive-topline { display: flex; align-items: center; justify-content: space-between; gap: 10px 22px; flex-wrap: wrap; margin-bottom: 14px; }
+.fg-record-links { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+.fg-record-links a { display: inline-flex; align-items: center; min-height: 38px; padding: 7px 12px; background: var(--archive-white); border: 1px solid var(--archive-rule); border-radius: 3px; font-size: 12px; font-weight: 500; color: var(--archive-forest); transition: border-color .15s ease, background-color .15s ease; }
+.fg-record-links a:hover { border-color: var(--archive-forest); background: var(--archive-sage); }
 .fg-archive-eyebrow { font: 500 10px/1.6 var(--mono); text-transform: uppercase; letter-spacing: .11em; color: var(--archive-muted); }
 .fg-archive-text-link { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; font-size: 13px; font-weight: 500; color: var(--archive-forest); text-decoration: underline; text-underline-offset: 4px; }
 .fg-archive-text-link svg { flex-shrink: 0; }

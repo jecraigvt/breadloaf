@@ -22,6 +22,7 @@ export const EditableNarratedMemoryItemSchema = NarratedMemoryItemSchema.extend(
 
 export const BulkNarrationCommitSchema = z.object({
   captureId: z.string().trim().min(8).max(100),
+  filePath: z.string().trim().max(300).nullable().optional(),
   items: z.array(EditableNarratedMemoryItemSchema).min(1).max(BULK_NARRATION_MAX_ITEMS),
 });
 

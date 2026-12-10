@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { normalizeDinnerDate } from "@/lib/dinner-dates";
 
 export async function PATCH(
   request: NextRequest,
@@ -17,10 +18,15 @@ export async function PATCH(
       data.notes = body.notes?.trim() || null;
     if (typeof body.headCount === "number" || body.headCount === null)
       data.headCount = body.headCount;
-    if (typeof body.date === "string") {
-      const dinnerDate = new Date(body.date);
-      dinnerDate.setHours(18, 0, 0, 0);
-      data.date = dinnerDate;
+    if (body.date !== undefined) {
+      try {
+        data.date = normalizeDinnerDate(body.date);
+      } catch {
+        return NextResponse.json(
+          { error: "Use a valid dinner date" },
+          { status: 400 }
+        );
+      }
     }
 
     const dinner = await prisma.dinnerSignup.update({

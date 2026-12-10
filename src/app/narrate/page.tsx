@@ -29,6 +29,7 @@ export default function NarratePage() {
   const [stage, setStage] = useState<Stage>("ready");
   const [error, setError] = useState<string | null>(null);
   const [recordingFile, setRecordingFile] = useState<File | null>(null);
+  const [retainedFilePath, setRetainedFilePath] = useState<string | null>(null);
   const [captureId, setCaptureId] = useState("");
   const [transcript, setTranscript] = useState("");
   const [items, setItems] = useState<EditableNarratedMemoryItem[]>([]);
@@ -45,6 +46,7 @@ export default function NarratePage() {
       const body = await response.json().catch(() => ({})) as {
         error?: string;
         transcript?: string;
+        filePath?: string;
         items?: EditableNarratedMemoryItem[];
       };
       if (!response.ok) throw new Error(body.error || "Bucky could not process this recording.");
@@ -52,6 +54,7 @@ export default function NarratePage() {
         throw new Error("No cataloguable items were found in that recording.");
       }
       setTranscript(body.transcript);
+      setRetainedFilePath(body.filePath ?? null);
       setItems(body.items);
       setCaptureId(freshCaptureId());
       setStage("review");
@@ -106,7 +109,7 @@ export default function NarratePage() {
       const response = await fetch("/api/narration", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ captureId, items }),
+        body: JSON.stringify({ captureId, filePath: retainedFilePath, items }),
       });
       const body = await response.json().catch(() => ({})) as { error?: string; savedCount?: number };
       if (!response.ok) throw new Error(body.error || "The memories could not be saved.");
@@ -123,6 +126,7 @@ export default function NarratePage() {
     setError(null);
     recorder.clearError();
     setRecordingFile(null);
+    setRetainedFilePath(null);
     setCaptureId("");
     setTranscript("");
     setItems([]);

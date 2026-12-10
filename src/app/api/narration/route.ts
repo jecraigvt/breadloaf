@@ -10,6 +10,8 @@ import {
 import { recordBuckyLedgerEntry } from "@/lib/bucky-ledger";
 import { segmentBulkNarration, transcribeMediaBuffer } from "@/lib/ai";
 import { indexMemory } from "@/lib/embeddings";
+import { storeFileBuffer } from "@/lib/file-storage";
+import { retainedPathName } from "@/lib/retained-file-security";
 import { prisma } from "@/lib/prisma";
 
 export const runtime = "nodejs";
@@ -34,21 +36,42 @@ async function prepareRecording(request: NextRequest) {
     );
   }
 
+  const buffer = Buffer.from(await recording.arrayBuffer());
+  const storedFile = await storeFileBuffer({
+    buffer,
+    fileName: recording.name || "bulk-narration.webm",
+    contentType: recording.type,
+  });
+
   const transcript = await transcribeMediaBuffer(
-    Buffer.from(await recording.arrayBuffer()),
-    recording.type,
-    recording.name || "bulk-narration"
+    buffer,
+    storedFile.fileType,
+    storedFile.fileName
   );
   const items = makeEditableNarratedMemoryItems(await segmentBulkNarration(transcript));
-  return NextResponse.json({ transcript, items });
+  return NextResponse.json({
+    transcript,
+    items,
+    filePath: storedFile.filePath,
+    checksum: storedFile.checksum,
+  });
 }
 
 async function commitMemories(request: NextRequest) {
   const input = BulkNarrationCommitSchema.parse(await request.json());
+  if (input.filePath) {
+    try {
+      retainedPathName(input.filePath);
+    } catch {
+      return NextResponse.json({ error: "Invalid retained audio file path." }, { status: 400 });
+    }
+  }
+
   const actor = await getCurrentActor(request);
   const source = actor
     ? `Bulk narration by ${actor.fullName}`
     : "Bulk narration by an unidentified family member";
+  const retainedFilePath = input.filePath ?? null;
 
   const committed = await prisma.$transaction(async (tx) => {
     const results: Array<{ id: string; topic: string; created: boolean }> = [];
@@ -71,6 +94,7 @@ async function commitMemories(request: NextRequest) {
           source,
           sourceType: "bulk_narration",
           sourceId,
+          filePath: retainedFilePath,
           scope: item.scope,
           subject: item.subject || null,
           location: item.location || null,
@@ -103,7 +127,10 @@ async function commitMemories(request: NextRequest) {
       entityId: input.captureId,
       sourceType: "bulk_narration",
       sourceId: input.captureId,
-      afterState: { memoryIds: created.map((memory) => memory.id) },
+      afterState: {
+        memoryIds: created.map((memory) => memory.id),
+        ...(retainedFilePath ? { filePath: retainedFilePath } : {}),
+      },
     });
   }
 

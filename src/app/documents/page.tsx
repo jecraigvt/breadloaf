@@ -227,6 +227,14 @@ export default function DocumentsPage() {
             <Clock3 size={16} aria-hidden="true" /> Bucky’s background tasks
           </Link>
         </div>
+        <nav className="fg-record-links" aria-label="Property record sections">
+          <Link href="/upload">Add / Scan</Link>
+          <Link href="/history">History of the Hill</Link>
+          <Link href="/maintenance">Maintenance</Link>
+          <Link href="/expenses">Expense Ledger</Link>
+          <Link href="/accounts">Corporation Accounts</Link>
+          <Link href="/narrate">Catalogue by Voice</Link>
+        </nav>
         {archiveHealth && (
           <section
             aria-label="Archive health"

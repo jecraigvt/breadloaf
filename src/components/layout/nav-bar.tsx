@@ -15,31 +15,32 @@ const navItems = [
     ),
   },
   {
+    href: "/assistant",
+    label: "Bucky",
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <path d="M4 5h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4V7a2 2 0 0 1 2-2z" />
+        <path d="M8 10h8M8 14h5" />
+      </svg>
+    ),
+  },
+  {
+    href: "/documents",
+    label: "Archive",
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+        <path d="M8 12h8M8 16h5" />
+      </svg>
+    ),
+  },
+  {
     href: "/calendar",
-    label: "Dates",
+    label: "Visits",
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
         <rect x="3" y="5" width="18" height="16" rx="1" />
         <path d="M8 3v4M16 3v4M3 10h18" />
-      </svg>
-    ),
-  },
-  {
-    href: "/stays",
-    label: "Rooms",
-    icon: (
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-        <path d="M3 18v-6a3 3 0 0 1 3-3h15v9M3 15h18M7 13h4" />
-      </svg>
-    ),
-  },
-  {
-    href: "/guide",
-    label: "Guide",
-    icon: (
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-        <path d="M3 6l6-3 6 3 6-3v15l-6 3-6-3-6 3z" />
-        <path d="M9 3v18M15 6v18" />
       </svg>
     ),
   },
@@ -55,8 +56,30 @@ const navItems = [
   },
 ];
 
+const ARCHIVE_PATHS = ["/documents", "/upload", "/history", "/narrate", "/mail-room"];
+const TOOLS_PATHS = [
+  "/more",
+  "/family",
+  "/maintenance",
+  "/expenses",
+  "/accounts",
+  "/grocery",
+  "/pantry",
+  "/checklists",
+  "/dinners",
+  "/bulletin",
+  "/guide",
+  "/emergency",
+  "/weather",
+  "/access",
+];
+
 export function NavBar() {
   const pathname = usePathname();
+
+  if (pathname.startsWith("/login") || pathname.startsWith("/smoothproof")) {
+    return null;
+  }
 
   return (
     <div className="nav-chrome">
@@ -66,9 +89,13 @@ export function NavBar() {
           const isActive =
             item.href === "/"
               ? pathname === "/"
-              : item.href === "/more"
-                ? ["/more", "/grocery", "/checklists", "/maintenance", "/expenses", "/documents", "/upload", "/accounts", "/emergency", "/dinners", "/bulletin", "/bucky", "/narrate", "/family", "/history"].some(path => pathname.startsWith(path))
-                : pathname.startsWith(item.href);
+              : item.href === "/assistant"
+                ? pathname.startsWith("/assistant") || pathname.startsWith("/bucky")
+                : item.href === "/documents"
+                  ? ARCHIVE_PATHS.some((path) => pathname.startsWith(path))
+                  : item.href === "/calendar"
+                    ? pathname.startsWith("/calendar") || pathname.startsWith("/stays")
+                    : TOOLS_PATHS.some((path) => pathname.startsWith(path));
 
           return (
             <Link
