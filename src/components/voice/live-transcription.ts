@@ -13,7 +13,7 @@ interface LiveMessage {
   };
 }
 
-const LIVE_ENDPOINT = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+export const LIVE_ENDPOINT = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
 const SAMPLE_RATE = 16000;
 const MAX_QUEUED_CHUNKS = 50;
 
