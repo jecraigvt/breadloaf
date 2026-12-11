@@ -4,7 +4,7 @@ import { LiveTranscriptPreview } from "@/components/voice/live-transcript-previe
 import { useState, useRef, useEffect } from "react";
 import Link from "next/link";
 import { Header } from "@/components/layout/header";
-import { Send, Loader2, Mountain, User, Trash2, Paperclip, FileText, X, Mic, Square, MessageCircle, CircleHelp, History, ArrowUpRight, CalendarDays, Clock3, Copy, Check } from "lucide-react";
+import { Send, Loader2, Mountain, User, Trash2, Paperclip, FileText, X, Mic, AudioLines, Square, MessageCircle, CircleHelp, History, ArrowUpRight, CalendarDays, Clock3, Copy, Check } from "lucide-react";
 import { BuckyLedgerPanel, BuckyQuestionsPanel } from "@/components/bucky/oversight-panel";
 import { ChatMessageContent } from "@/components/bucky/chat-message-content";
 import {
@@ -12,7 +12,12 @@ import {
   RECORDING_WARN_SECONDS,
   useVoiceRecorder,
 } from "@/components/voice/use-voice-recorder";
-import { consumeVoiceHandoff } from "@/lib/voice-handoff";
+import {
+  combineVoiceTranscriptWithDraft,
+  consumeVoiceHandoffPayload,
+  parseAssistantRecordParam,
+  type VoiceMode,
+} from "@/lib/voice-handoff";
 import "../fieldguide-bucky.css";
 
 interface Message {
@@ -56,6 +61,8 @@ export default function AssistantPage() {
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<File[]>([]);
   const [loading, setLoading] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [recordingMode, setRecordingMode] = useState<VoiceMode>("chat");
   const [entryError, setEntryError] = useState<string | null>(null);
   const [copiedMessage, setCopiedMessage] = useState<number | null>(null);
   const [completedInteractions, setCompletedInteractions] = useState<number | null>(null);
@@ -66,6 +73,13 @@ export default function AssistantPage() {
   const entryHandledRef = useRef(false);
   const historyGuardRef = useRef(false);
   const sendingRef = useRef(false);
+  const transcribingRef = useRef(false);
+  const recordingModeRef = useRef<VoiceMode>("chat");
+  const messagesRef = useRef<Message[]>(messages);
+  messagesRef.current = messages;
+  const inputValueRef = useRef(input);
+  inputValueRef.current = input;
+  const liveTranscriptRef = useRef("");
   const followReplyRef = useRef(true);
   const [showLatest, setShowLatest] = useState(false);
 
@@ -97,10 +111,10 @@ export default function AssistantPage() {
   useEffect(() => {
     if (followReplyRef.current) {
       scrollRef.current?.scrollTo({
-        top: messages.length ? scrollRef.current.scrollHeight : 0,
+        top: messages.length || transcribing ? scrollRef.current.scrollHeight : 0,
       });
     }
-  }, [messages, activeTab, loading]);
+  }, [messages, activeTab, loading, transcribing]);
 
   useEffect(() => {
     const textarea = inputRef.current;
@@ -159,8 +173,9 @@ export default function AssistantPage() {
     const content =
       [typedText.trim(), attachmentLines].filter(Boolean).join("\n") || "📎";
 
+    const baseMessages = messagesRef.current;
     const userMessage: Message = { role: "user", content };
-    const newMessages = [...messages, userMessage];
+    const newMessages = [...baseMessages, userMessage];
     setMessages(newMessages);
     setInput("");
     setAttachments([]);
@@ -233,7 +248,7 @@ export default function AssistantPage() {
       if (!responseStarted) {
         // Put the text and attachments back so an irreplaceable voice memo
         // remains available. Retrying is an explicit user action.
-        setMessages([...messages, { role: "model", content: serverMessage }]);
+        setMessages([...baseMessages, { role: "model", content: serverMessage }]);
         setInput(typedText);
         setAttachments(files);
       } else {
@@ -248,29 +263,108 @@ export default function AssistantPage() {
     }
   };
 
-  // Submit immediately when recording stops. This matches the homepage mic and
-  // avoids leaving an irreplaceable recording in an unsent attachment chip.
+  const sendVoiceChat = async (
+    file: File,
+    options?: { draftText?: string; fallbackTranscript?: string }
+  ) => {
+    if (sendingRef.current || transcribingRef.current) return;
+    historyGuardRef.current = true;
+    transcribingRef.current = true;
+    followReplyRef.current = true;
+    setShowLatest(false);
+    setEntryError(null);
+    setTranscribing(true);
+
+    try {
+      const formData = new FormData();
+      formData.append("audio", file);
+      const res = await fetch("/api/voice/transcribe", {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({})) as {
+        transcript?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.transcript?.trim()) {
+        throw new Error(data.error || "Could not transcribe what you said. Try tapping Talk again.");
+      }
+
+      const combined = combineVoiceTranscriptWithDraft(options?.draftText ?? "", data.transcript);
+      transcribingRef.current = false;
+      setTranscribing(false);
+      await sendMessage({ text: combined, files: [] });
+    } catch (err) {
+      transcribingRef.current = false;
+      setTranscribing(false);
+      if (options?.fallbackTranscript?.trim()) {
+        setInput(combineVoiceTranscriptWithDraft(options?.draftText ?? "", options.fallbackTranscript));
+        inputRef.current?.focus();
+        setEntryError("Couldn’t finish full transcription — edit or send the live transcript below.");
+      } else {
+        setEntryError(
+          err instanceof Error && err.message
+            ? err.message
+            : "Could not transcribe what you said. Try tapping Talk again."
+        );
+      }
+    }
+  };
+
+  // Submit immediately when recording stops. Talk transcribes ephemerally to
+  // chat text; Dictate saves the audio to the archival voice pipeline.
   const recorder = useVoiceRecorder({
-    fileName: voiceMemoName,
-    onComplete: (file) => void sendMessage({ files: [file], text: input }),
+    fileName: (extension) =>
+      recordingModeRef.current === "chat"
+        ? `Voice question.${extension}`
+        : voiceMemoName(extension),
+    onComplete: (file) => {
+      if (recordingModeRef.current === "chat") {
+        void sendVoiceChat(file, {
+          draftText: inputValueRef.current,
+          fallbackTranscript: liveTranscriptRef.current,
+        });
+      } else {
+        void sendMessage({ files: [file], text: inputValueRef.current });
+      }
+    },
   });
+
+  useEffect(() => {
+    liveTranscriptRef.current = recorder.liveTranscript;
+  }, [recorder.liveTranscript]);
+
+  const startVoiceMode = (mode: VoiceMode) => {
+    if (loading || transcribing || recorder.starting || recorder.recording) return;
+    recordingModeRef.current = mode;
+    setRecordingMode(mode);
+    setEntryError(null);
+    void recorder.startRecording();
+  };
 
   useEffect(() => {
     if (entryHandledRef.current) return;
     entryHandledRef.current = true;
     const params = new URLSearchParams(window.location.search);
     const voiceToken = params.get("voice");
-    const shouldRecord = params.get("record") === "1";
+    const requestedMode = parseAssistantRecordParam(params.get("record"));
 
     if (voiceToken) {
-      const file = consumeVoiceHandoff(voiceToken);
-      if (file) void sendMessage({ files: [file], text: "" });
-      else setEntryError("That recording is no longer available. Tap the microphone to record it again.");
-    } else if (shouldRecord) {
-      void recorder.startRecording();
+      const payload = consumeVoiceHandoffPayload(voiceToken);
+      if (payload) {
+        if (payload.mode === "chat") {
+          void sendVoiceChat(payload.file, { fallbackTranscript: payload.fallbackTranscript });
+        } else {
+          void sendMessage({ files: [payload.file], text: "" });
+        }
+      } else {
+        setEntryError("That recording is no longer available. Tap Talk or Dictate to try again.");
+      }
+    } else if (requestedMode) {
+      startVoiceMode(requestedMode);
     }
 
-    if (voiceToken || shouldRecord) {
+    if (voiceToken || requestedMode) {
       params.delete("voice");
       params.delete("record");
       const query = params.toString();
@@ -281,7 +375,7 @@ export default function AssistantPage() {
   }, []);
 
   const clearChat = () => {
-    if (sendingRef.current || recorder.recording || recorder.starting) return;
+    if (sendingRef.current || transcribingRef.current || transcribing || recorder.recording || recorder.starting) return;
     historyGuardRef.current = true;
     setMessages([]);
     setCopiedMessage(null);
@@ -387,8 +481,7 @@ export default function AssistantPage() {
             </div>
             </div>
             <p className="fg-bucky-intro">
-              Ask about the house, attach a document, or leave a voice memo for
-              the family notebook.
+              Type or tap Talk to chat with Bucky, attach a document, or tap Dictate to save a recorded note to the family archive.
             </p>
             {completedInteractions !== null && completedInteractions < STARTER_QUESTION_LIMIT && (
             <div className="fg-bucky-suggestions">
@@ -449,6 +542,18 @@ export default function AssistantPage() {
           </div>
         ))}
 
+        {transcribing && (
+          <div className="fg-bucky-message is-user" role="status">
+            <div className="fg-bucky-thinking">
+              <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+              <span>Transcribing what you said…</span>
+            </div>
+            <div className="fg-bucky-avatar">
+              <User size={16} aria-hidden="true" />
+            </div>
+          </div>
+        )}
+
         {loading && messages[messages.length - 1]?.role === "user" && (
           <div className="fg-bucky-message is-bucky" role="status">
             <div className="fg-bucky-avatar">
@@ -495,29 +600,53 @@ export default function AssistantPage() {
             </div>
           )}
           {recorder.recording && (
-            <div className="fg-bucky-recording flex flex-wrap items-center gap-3 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse flex-shrink-0" />
-              <span className="text-sm font-medium text-red-700 tabular-nums">
-                Recording {formatRecordingClock(recorder.seconds)}
+            <div
+              className={`fg-bucky-recording flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2 ${
+                recordingMode === "chat"
+                  ? "border-green-200 bg-green-50"
+                  : "border-red-200 bg-red-50"
+              }`}
+            >
+              <span
+                className={`h-2.5 w-2.5 flex-shrink-0 animate-pulse rounded-full ${
+                  recordingMode === "chat" ? "bg-green-700" : "bg-red-500"
+                }`}
+              />
+              <span
+                className={`text-sm font-medium tabular-nums ${
+                  recordingMode === "chat" ? "text-green-900" : "text-red-700"
+                }`}
+              >
+                {recordingMode === "chat"
+                  ? `Listening ${formatRecordingClock(recorder.seconds)} · Chat with Bucky (not saved as an audio file)`
+                  : `Recording dictation ${formatRecordingClock(recorder.seconds)} · Saved to the family record`}
               </span>
               {recorder.seconds >= RECORDING_WARN_SECONDS && (
                 <span className="text-xs text-amber-700">
-                  Getting long — wrap up so Bucky can listen to all of it
+                  {recordingMode === "chat"
+                    ? "Getting long — wrap up so Bucky catches your whole question"
+                    : "Getting long — wrap up so Bucky can listen to all of it"}
                 </span>
               )}
               <span className="flex-1" />
               <button
+                type="button"
                 onClick={() => recorder.stopRecording(true)}
-                className="px-2 py-1 rounded-lg text-xs text-stone-500 hover:bg-stone-100"
+                className="px-2 py-1 rounded-lg text-xs text-stone-600 hover:bg-stone-200/70"
               >
                 Cancel
               </button>
               <button
+                type="button"
                 onClick={() => recorder.stopRecording(false)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700"
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-white text-xs font-medium ${
+                  recordingMode === "chat"
+                    ? "bg-[#2c4c35] hover:bg-[#1e3826]"
+                    : "bg-red-600 hover:bg-red-700"
+                }`}
               >
                 <Square size={12} fill="currentColor" />
-                Stop
+                {recordingMode === "chat" ? "Ask Bucky" : "Stop & save"}
               </button>
               <LiveTranscriptPreview text={recorder.liveTranscript} status={recorder.liveStatus} />
             </div>
@@ -556,7 +685,7 @@ export default function AssistantPage() {
                 const desktopKeyboard = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && desktopKeyboard) {
                   e.preventDefault();
-                  if (!recorder.recording && !recorder.starting) void sendMessage();
+                  if (!transcribing && !recorder.recording && !recorder.starting) void sendMessage();
                 }
               }}
               placeholder={
@@ -580,47 +709,74 @@ export default function AssistantPage() {
                 e.target.value = "";
               }}
             />
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              disabled={loading || recorder.recording || recorder.starting}
-              className="fg-bucky-composer-button fg-bucky-attach"
-              aria-label="Attach a document"
-              title="Attach a document"
-            >
-              <Paperclip size={20} />
-            </button>
-            <button
-              onClick={() => (recorder.recording ? recorder.stopRecording(false) : void recorder.startRecording())}
-              disabled={loading || recorder.starting}
-              className={`fg-bucky-composer-button fg-bucky-record ${
-                recorder.recording
-                  ? "text-red-600 bg-red-50"
-                  : "text-stone-400 hover:text-green-700 hover:bg-green-50"
-              }`}
-              aria-label={recorder.recording ? "Stop recording" : "Record a voice memo"}
-              title={recorder.recording ? "Stop recording" : "Record a voice memo"}
-            >
-              <Mic size={20} />
-            </button>
-            {messages.length > 0 && (
+            <div className="fg-bucky-composer-bar">
               <button
-                onClick={clearChat}
-                disabled={loading || recorder.recording || recorder.starting}
-                className="fg-bucky-composer-button fg-bucky-clear"
-                aria-label="Clear chat"
-                title="Clear chat"
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={loading || transcribing || recorder.recording || recorder.starting}
+                className="fg-bucky-composer-button fg-bucky-attach"
+                aria-label="Attach a document"
+                title="Attach a document"
               >
-                <Trash2 size={20} />
+                <Paperclip size={18} />
               </button>
-            )}
-            <button
-              onClick={() => void sendMessage()}
-              disabled={(!input.trim() && attachments.length === 0) || loading || recorder.recording || recorder.starting}
-              className="fg-bucky-composer-button fg-bucky-send"
-              aria-label="Send message to Bucky"
-            >
-              {loading ? <Loader2 size={20} className="animate-spin" aria-hidden="true" /> : <Send size={20} aria-hidden="true" />}
-            </button>
+              <button
+                type="button"
+                onClick={() =>
+                  recorder.recording && recordingMode === "chat"
+                    ? recorder.stopRecording(false)
+                    : startVoiceMode("chat")
+                }
+                disabled={loading || transcribing || recorder.starting || (recorder.recording && recordingMode !== "chat")}
+                className={`fg-bucky-composer-pill fg-bucky-talk ${
+                  recorder.recording && recordingMode === "chat" ? "is-recording" : ""
+                }`}
+                aria-label={recorder.recording && recordingMode === "chat" ? "Stop talking and ask Bucky" : "Talk to Bucky by voice"}
+                title={recorder.recording && recordingMode === "chat" ? "Stop talking and ask Bucky" : "Talk to Bucky by voice"}
+              >
+                <Mic size={16} aria-hidden="true" />
+                <span>{recorder.recording && recordingMode === "chat" ? "Stop" : "Talk"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  recorder.recording && recordingMode === "dictate"
+                    ? recorder.stopRecording(false)
+                    : startVoiceMode("dictate")
+                }
+                disabled={loading || transcribing || recorder.starting || (recorder.recording && recordingMode !== "dictate")}
+                className={`fg-bucky-composer-pill fg-bucky-dictate ${
+                  recorder.recording && recordingMode === "dictate" ? "is-recording" : ""
+                }`}
+                aria-label={recorder.recording && recordingMode === "dictate" ? "Stop dictation and save to archive" : "Dictate a record for the archive"}
+                title={recorder.recording && recordingMode === "dictate" ? "Stop dictation and save to archive" : "Dictate a record for the archive"}
+              >
+                <AudioLines size={16} aria-hidden="true" />
+                <span>{recorder.recording && recordingMode === "dictate" ? "Stop" : "Dictate"}</span>
+              </button>
+              <span className="fg-bucky-composer-spacer" />
+              {messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearChat}
+                  disabled={loading || transcribing || recorder.recording || recorder.starting}
+                  className="fg-bucky-composer-button fg-bucky-clear"
+                  aria-label="Clear chat"
+                  title="Clear chat"
+                >
+                  <Trash2 size={18} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void sendMessage()}
+                disabled={(!input.trim() && attachments.length === 0) || loading || transcribing || recorder.recording || recorder.starting}
+                className="fg-bucky-composer-button fg-bucky-send"
+                aria-label="Send message to Bucky"
+              >
+                {loading || transcribing ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <Send size={18} aria-hidden="true" />}
+              </button>
+            </div>
           </div>
           <p id="bucky-composer-hint" className="fg-bucky-composer-hint">
             <span className="fg-bucky-keyboard-hint">Enter to send · Shift + Enter for a new line</span>
