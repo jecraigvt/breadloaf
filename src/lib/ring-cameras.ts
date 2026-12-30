@@ -97,9 +97,21 @@ export interface CameraInfo {
   powerMode: "wired" | "battery" | "unknown";
 }
 
+export type SnapshotSource = "ring-fresh" | "webrtc-live" | "ring-latest" | "cache";
+
+export interface LiveSnapshotResult {
+  buffer: Buffer;
+  capturedAtMs: number;
+  ringTimeMillis: number | null;
+  source: SnapshotSource;
+}
+
 interface SnapshotCacheEntry {
   buffer: Buffer;
   fetchedAt: number;
+  capturedAtMs: number;
+  ringTimeMillis: number | null;
+  source: SnapshotSource;
 }
 
 interface RingGlobalState {
@@ -108,8 +120,8 @@ interface RingGlobalState {
   camerasById: Map<string, RingCamera>;
   cameraInfos: CameraInfo[];
   snapshotCache: Map<string, SnapshotCacheEntry>;
-  lastGoodSnapshots: Map<string, Buffer>;
-  inFlightSnapshots: Map<string, Promise<Buffer>>;
+  lastGoodSnapshots: Map<string, SnapshotCacheEntry>;
+  inFlightSnapshots: Map<string, Promise<LiveSnapshotResult>>;
   motionDebounce: Map<string, number>;
   subscribedCameraIds: Set<number>;
   pushRegisteredIds: Set<number>;
@@ -156,6 +168,24 @@ function state(): RingGlobalState {
 }
 
 // ─── Pure helpers (unit-tested) ──────────────────────────────────
+
+export function buildAppSnapsNextUrl(
+  cameraId: string | number,
+  options: { force?: boolean; afterMs?: number; maxWaitMs?: number } = {}
+): string {
+  const params = new URLSearchParams();
+  if (typeof options.afterMs === "number" && Number.isFinite(options.afterMs)) {
+    params.set("after-ms", String(Math.trunc(options.afterMs)));
+  }
+  if (typeof options.maxWaitMs === "number" && Number.isFinite(options.maxWaitMs)) {
+    params.set("max-wait-ms", String(Math.trunc(options.maxWaitMs)));
+  }
+  if (options.force) {
+    params.set("extras", "force");
+  }
+  const qs = params.toString();
+  return `https://app-snaps.ring.com/snapshots/next/${cameraId}${qs ? `?${qs}` : ""}`;
+}
 
 export function isValidJpegBuffer(buf: unknown): buf is Buffer {
   return (
@@ -667,6 +697,11 @@ function startV3HistoryPoller(api: RingApi): void {
   s.historyPollerTimer = timer;
 }
 
+function extractRingTimeMillis(resp: unknown): number | null {
+  const val = (resp as { timeMillis?: unknown } | null)?.timeMillis;
+  return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : null;
+}
+
 async function captureSingleFrameFallback(cam: RingCamera): Promise<Buffer | null> {
   if (!(await isFfmpegAvailable())) return null;
   const tmpPath = path.join(os.tmpdir(), `ring-frame-${cam.id}-${Date.now()}.jpg`);
@@ -676,6 +711,8 @@ async function captureSingleFrameFallback(cam: RingCamera): Promise<Buffer | nul
 
   try {
     liveCall = await cam.streamVideo({
+      audio: ["-an"],
+      video: ["-vcodec", "mjpeg", "-pix_fmt", "yuvj420p", "-strict", "unofficial"],
       output: ["-frames:v", "1", "-q:v", "3", "-f", "image2", "-y", tmpPath],
     });
     const session = liveCall;
@@ -726,13 +763,125 @@ async function captureSingleFrameFallback(cam: RingCamera): Promise<Buffer | nul
 
 async function fetchFreshCameraJpeg(
   cam: RingCamera,
-  api: RingApi
-): Promise<Buffer> {
+  api: RingApi,
+  options: { requireFresh?: boolean; prevEntry?: SnapshotCacheEntry } = {}
+): Promise<LiveSnapshotResult> {
+  const prevEntry = options.prevEntry;
+
+  if (options.requireFresh) {
+    const afterMs = prevEntry?.ringTimeMillis
+      ? prevEntry.ringTimeMillis + 1
+      : Date.now() - 10_000;
+    let lastReason = "no newer frame";
+
+    const freshAttempts: Array<{
+      force: boolean;
+      maxWaitMs: number;
+      timeout: number;
+      delayBeforeMs: number;
+    }> = [
+      { force: true, maxWaitMs: 5_000, timeout: 10_000, delayBeforeMs: 0 },
+      { force: false, maxWaitMs: 4_000, timeout: 9_000, delayBeforeMs: 1_500 },
+    ];
+
+    for (let i = 0; i < freshAttempts.length; i++) {
+      const attempt = freshAttempts[i];
+      if (attempt.delayBeforeMs > 0) {
+        await sleep(attempt.delayBeforeMs);
+      }
+      try {
+        const resp: unknown = await api.restClient.request<Buffer>({
+          url: buildAppSnapsNextUrl(cam.id, {
+            afterMs,
+            maxWaitMs: attempt.maxWaitMs,
+            force: attempt.force,
+          }),
+          responseType: "buffer",
+          headers: { accept: "image/jpeg" },
+          allowNoResponse: true,
+          timeout: attempt.timeout,
+        });
+        if (isValidJpegBuffer(resp) && (!prevEntry || !resp.equals(prevEntry.buffer))) {
+          const ringTimeMillis = extractRingTimeMillis(resp);
+          console.log(
+            `[Ring Snapshot] ${cam.name}: OK fresh (${resp.length}B, attempt ${i + 1})`
+          );
+          return {
+            buffer: resp,
+            capturedAtMs: ringTimeMillis ?? Date.now(),
+            ringTimeMillis,
+            source: "ring-fresh",
+          };
+        }
+        const len = Buffer.isBuffer(resp) ? resp.length : -1;
+        lastReason =
+          len > 200 ? "returned unchanged frame" : `invalid/empty snapshot (${len}B)`;
+        console.warn(
+          `[Ring Snapshot] ${cam.name}: fresh attempt ${i + 1} ${lastReason}`
+        );
+      } catch (err) {
+        lastReason = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[Ring Snapshot] ${cam.name}: fresh attempt ${i + 1} failed: ${lastReason}`
+        );
+      }
+    }
+
+    const fallback = await captureSingleFrameFallback(cam);
+    if (fallback) {
+      return {
+        buffer: fallback,
+        capturedAtMs: Date.now(),
+        ringTimeMillis: prevEntry?.ringTimeMillis ?? null,
+        source: "webrtc-live",
+      };
+    }
+
+    try {
+      const latestResp: unknown = await api.restClient.request<Buffer>({
+        url: buildAppSnapsNextUrl(cam.id, { force: true }),
+        responseType: "buffer",
+        headers: { accept: "image/jpeg" },
+        allowNoResponse: true,
+        timeout: 10_000,
+      });
+      if (isValidJpegBuffer(latestResp)) {
+        const ringTimeMillis = extractRingTimeMillis(latestResp);
+        console.log(
+          `[Ring Snapshot] ${cam.name}: OK latest fallback (${latestResp.length}B)`
+        );
+        return {
+          buffer: latestResp,
+          capturedAtMs: ringTimeMillis ?? Date.now(),
+          ringTimeMillis,
+          source: "ring-latest",
+        };
+      }
+    } catch (err) {
+      lastReason = err instanceof Error ? err.message : String(err);
+    }
+
+    if (prevEntry && isValidJpegBuffer(prevEntry.buffer)) {
+      console.warn(
+        `[Ring Snapshot] ${cam.name}: returning cached frame (${prevEntry.buffer.length}B)`
+      );
+      return {
+        buffer: prevEntry.buffer,
+        capturedAtMs: prevEntry.capturedAtMs,
+        ringTimeMillis: prevEntry.ringTimeMillis,
+        source: "cache",
+      };
+    }
+
+    const message = `Snapshot unavailable for ${cam.name}: ${lastReason}`;
+    console.error(`[Ring Snapshot] ${message}`);
+    throw new Error(message);
+  }
+
   const attempts: Array<{ force: boolean; delayBeforeMs: number }> = [
     { force: true, delayBeforeMs: 0 },
     { force: false, delayBeforeMs: SNAPSHOT_RETRY_DELAYS_MS[0] },
     { force: false, delayBeforeMs: SNAPSHOT_RETRY_DELAYS_MS[1] },
-    { force: true, delayBeforeMs: SNAPSHOT_RETRY_DELAYS_MS[2] },
   ];
 
   let lastReason = "empty response";
@@ -741,20 +890,25 @@ async function fetchFreshCameraJpeg(
     if (attempt.delayBeforeMs > 0) {
       await sleep(attempt.delayBeforeMs);
     }
-    const qs = attempt.force ? "?extras=force" : "";
     try {
       const resp: unknown = await api.restClient.request<Buffer>({
-        url: `https://app-snaps.ring.com/snapshots/next/${cam.id}${qs}`,
+        url: buildAppSnapsNextUrl(cam.id, { force: attempt.force }),
         responseType: "buffer",
         headers: { accept: "image/jpeg" },
         allowNoResponse: true,
         timeout: 12_000,
       });
       if (isValidJpegBuffer(resp)) {
+        const ringTimeMillis = extractRingTimeMillis(resp);
         console.log(
           `[Ring Snapshot] ${cam.name}: OK (${resp.length}B, attempt ${i + 1})`
         );
-        return resp;
+        return {
+          buffer: resp,
+          capturedAtMs: ringTimeMillis ?? Date.now(),
+          ringTimeMillis,
+          source: "ring-latest",
+        };
       }
       const len = Buffer.isBuffer(resp) ? resp.length : -1;
       lastReason = `invalid/empty snapshot (${len}B)`;
@@ -770,7 +924,14 @@ async function fetchFreshCameraJpeg(
   }
 
   const fallback = await captureSingleFrameFallback(cam);
-  if (fallback) return fallback;
+  if (fallback) {
+    return {
+      buffer: fallback,
+      capturedAtMs: Date.now(),
+      ringTimeMillis: prevEntry?.ringTimeMillis ?? null,
+      source: "webrtc-live",
+    };
+  }
 
   const message = `Snapshot unavailable for ${cam.name}: ${lastReason}`;
   console.error(`[Ring Snapshot] ${message}`);
@@ -957,11 +1118,22 @@ async function handleCameraMotion(
   if (!api) {
     throw new Error(s.lastError || "Ring cameras are not connected");
   }
-  const snapshot = await fetchFreshCameraJpeg(cam, api);
+  const snapshotResult = await fetchFreshCameraJpeg(cam, api, {
+    requireFresh: true,
+    prevEntry: s.lastGoodSnapshots.get(key),
+  });
+  const snapshot = snapshotResult.buffer;
   await mkdir(UPLOADS_DIR, { recursive: true });
   await writeFile(path.join(UPLOADS_DIR, snapFileName), snapshot);
-  s.snapshotCache.set(key, { buffer: snapshot, fetchedAt: Date.now() });
-  s.lastGoodSnapshots.set(key, snapshot);
+  const cacheEntry: SnapshotCacheEntry = {
+    buffer: snapshot,
+    fetchedAt: Date.now(),
+    capturedAtMs: snapshotResult.capturedAtMs,
+    ringTimeMillis: snapshotResult.ringTimeMillis,
+    source: snapshotResult.source,
+  };
+  s.snapshotCache.set(key, cacheEntry);
+  s.lastGoodSnapshots.set(key, cacheEntry);
 
   const [analysis, clipPath] = await Promise.all([
     analyzeMotionFrame({
@@ -1143,10 +1315,10 @@ export async function listCamerasStatus() {
   };
 }
 
-export async function getLiveCameraSnapshot(
+export async function getLiveCameraSnapshotWithMeta(
   cameraId: string,
   options: { forceRefresh?: boolean } = {}
-): Promise<Buffer> {
+): Promise<LiveSnapshotResult> {
   const s = state();
   const api = await getRingApi();
   if (!api) {
@@ -1168,36 +1340,65 @@ export async function getLiveCameraSnapshot(
     cached &&
     Date.now() - cached.fetchedAt < SNAPSHOT_CACHE_MS
   ) {
-    return cached.buffer;
+    return {
+      buffer: cached.buffer,
+      capturedAtMs: cached.capturedAtMs,
+      ringTimeMillis: cached.ringTimeMillis,
+      source: "cache",
+    };
   }
 
-  const existingPromise = s.inFlightSnapshots.get(cameraId);
+  const inFlightKey = `${cameraId}:${options.forceRefresh ? "fresh" : "cached"}`;
+  const existingPromise = s.inFlightSnapshots.get(inFlightKey);
   if (existingPromise) return existingPromise;
 
-  const promise = fetchFreshCameraJpeg(cam, api)
-    .then((buffer) => {
-      s.snapshotCache.set(cameraId, { buffer, fetchedAt: Date.now() });
-      s.lastGoodSnapshots.set(cameraId, buffer);
-      return buffer;
+  const prevEntry = s.lastGoodSnapshots.get(cameraId);
+  const promise = fetchFreshCameraJpeg(cam, api, {
+    requireFresh: Boolean(options.forceRefresh),
+    prevEntry,
+  })
+    .then((result) => {
+      const entry: SnapshotCacheEntry = {
+        buffer: result.buffer,
+        fetchedAt: Date.now(),
+        capturedAtMs: result.capturedAtMs,
+        ringTimeMillis: result.ringTimeMillis,
+        source: result.source,
+      };
+      s.snapshotCache.set(cameraId, entry);
+      s.lastGoodSnapshots.set(cameraId, entry);
+      return result;
     })
     .catch((err) => {
       const lastGood = !options.forceRefresh
         ? s.lastGoodSnapshots.get(cameraId)
         : undefined;
-      if (lastGood && isValidJpegBuffer(lastGood)) {
+      if (lastGood && isValidJpegBuffer(lastGood.buffer)) {
         console.warn(
-          `[Ring Snapshot] ${cam.name}: serving last good snapshot (${lastGood.length}B)`
+          `[Ring Snapshot] ${cam.name}: serving last good snapshot (${lastGood.buffer.length}B)`
         );
-        return lastGood;
+        return {
+          buffer: lastGood.buffer,
+          capturedAtMs: lastGood.capturedAtMs,
+          ringTimeMillis: lastGood.ringTimeMillis,
+          source: "cache" as const,
+        };
       }
       throw err;
     })
     .finally(() => {
-      s.inFlightSnapshots.delete(cameraId);
+      s.inFlightSnapshots.delete(inFlightKey);
     });
 
-  s.inFlightSnapshots.set(cameraId, promise);
+  s.inFlightSnapshots.set(inFlightKey, promise);
   return promise;
+}
+
+export async function getLiveCameraSnapshot(
+  cameraId: string,
+  options: { forceRefresh?: boolean } = {}
+): Promise<Buffer> {
+  return (await getLiveCameraSnapshotWithMeta(cameraId, options)).buffer;
 }
 
 export async function saveManualSnapshot(cameraId: string) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Header } from "@/components/layout/header";
 import {
   BellOff,
@@ -81,13 +81,26 @@ function formatSnoozeUntil(iso: string): string {
   });
 }
 
+function formatFrameTime(iso: string): string {
+  return new Date(iso).toLocaleTimeString("en-US", {
+    timeZone: "America/New_York",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 export default function CamerasPage() {
   const [status, setStatus] = useState<CamerasStatus | null>(null);
   const [events, setEvents] = useState<CameraEvent[]>([]);
   const [filter, setFilter] = useState<ArchiveFilter>("wildlife");
   const [loading, setLoading] = useState(true);
   const [eventsLoading, setEventsLoading] = useState(true);
-  const [nonces, setNonces] = useState<Record<string, { t: number; refresh: boolean }>>({});
+  const [refreshingCams, setRefreshingCams] = useState<Record<string, boolean>>({});
+  const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
+  const [frameMeta, setFrameMeta] = useState<Record<string, { capturedAt: string; source: string }>>({});
+  const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
+  const blobUrlsRef = useRef<Record<string, string>>({});
   const [openClipId, setOpenClipId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -127,11 +140,48 @@ export default function CamerasPage() {
     void loadEvents(filter);
   }, [filter, loadEvents]);
 
-  const refreshCamera = (cameraId: string) => {
-    setNonces((prev) => ({
-      ...prev,
-      [cameraId]: { t: Date.now(), refresh: true },
-    }));
+  useEffect(() => {
+    const urls = blobUrlsRef.current;
+    return () => {
+      for (const url of Object.values(urls)) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
+
+  const refreshCamera = async (cam: CameraInfo) => {
+    if (refreshingCams[cam.id]) return;
+    setRefreshingCams((prev) => ({ ...prev, [cam.id]: true }));
+    setImgErrors((prev) => ({ ...prev, [cam.id]: false }));
+    try {
+      const res = await fetch(
+        `/api/cameras/${cam.id}/snapshot?refresh=1&t=${Date.now()}`,
+        { cache: "no-store" }
+      );
+      if (!res.ok) {
+        setNotice(`Could not refresh ${cam.name} right now.`);
+        return;
+      }
+      const capturedAt =
+        res.headers.get("X-Snapshot-Captured-At") || new Date().toISOString();
+      const source = res.headers.get("X-Snapshot-Source") || "ring-latest";
+      const blob = await res.blob();
+      const nextUrl = URL.createObjectURL(blob);
+      const prevUrl = blobUrlsRef.current[cam.id];
+      if (prevUrl) {
+        URL.revokeObjectURL(prevUrl);
+      }
+      blobUrlsRef.current[cam.id] = nextUrl;
+      setBlobUrls((prev) => ({ ...prev, [cam.id]: nextUrl }));
+      setFrameMeta((prev) => ({
+        ...prev,
+        [cam.id]: { capturedAt, source },
+      }));
+    } catch {
+      setNotice(`Could not refresh ${cam.name} right now.`);
+    } finally {
+      setRefreshingCams((prev) => ({ ...prev, [cam.id]: false }));
+    }
   };
 
   const handleSaveSnapshot = async (cam: CameraInfo) => {
@@ -463,10 +513,11 @@ export default function CamerasPage() {
 
             <div className="space-y-3">
               {status.cameras.map((cam) => {
-                const nonce = nonces[cam.id];
-                const imgSrc = nonce
-                  ? `/api/cameras/${cam.id}/snapshot?refresh=${nonce.refresh ? "1" : "0"}&t=${nonce.t}`
-                  : `/api/cameras/${cam.id}/snapshot`;
+                const isRefreshing = Boolean(refreshingCams[cam.id]);
+                const blobUrl = blobUrls[cam.id];
+                const imgSrc = blobUrl || `/api/cameras/${cam.id}/snapshot`;
+                const meta = frameMeta[cam.id];
+                const hasError = Boolean(imgErrors[cam.id]) && !blobUrl;
                 return (
                   <article
                     key={cam.id}
@@ -488,11 +539,12 @@ export default function CamerasPage() {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => refreshCamera(cam.id)}
-                          className="inline-flex items-center gap-1 rounded-md border border-stone-200 px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                          onClick={() => void refreshCamera(cam)}
+                          disabled={isRefreshing}
+                          className="inline-flex items-center gap-1 rounded-md border border-stone-200 px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-60"
                         >
-                          <RefreshCw size={12} />
-                          Refresh
+                          <RefreshCw size={12} className={isRefreshing ? "animate-spin" : ""} />
+                          {isRefreshing ? "Refreshing…" : "Refresh"}
                         </button>
                         <button
                           type="button"
@@ -523,12 +575,51 @@ export default function CamerasPage() {
                       </div>
                     </div>
                     <div className="bg-stone-900 aspect-video relative">
-                      <img
-                        src={imgSrc}
-                        alt={`Live snapshot from ${cam.name}`}
-                        className="w-full h-full object-cover"
-                        loading="lazy"
-                      />
+                      {hasError ? (
+                        <div className="w-full h-full flex items-center justify-center text-xs text-stone-300 px-4 text-center">
+                          Snapshot unavailable — tap Refresh
+                        </div>
+                      ) : (
+                        <img
+                          src={imgSrc}
+                          alt={`Live snapshot from ${cam.name}`}
+                          className="w-full h-full object-cover"
+                          loading="lazy"
+                          onLoad={() => {
+                            setImgErrors((prev) =>
+                              prev[cam.id] ? { ...prev, [cam.id]: false } : prev
+                            );
+                            setFrameMeta((prev) =>
+                              prev[cam.id]
+                                ? prev
+                                : {
+                                    ...prev,
+                                    [cam.id]: {
+                                      capturedAt: new Date().toISOString(),
+                                      source: "ring-latest",
+                                    },
+                                  }
+                            );
+                          }}
+                          onError={() => {
+                            setImgErrors((prev) => ({ ...prev, [cam.id]: true }));
+                          }}
+                        />
+                      )}
+                      {isRefreshing && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-black/25 pointer-events-none">
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-black/70 px-2.5 py-1 text-[11px] font-medium text-white">
+                            <Loader2 size={12} className="animate-spin" />
+                            Capturing live frame…
+                          </span>
+                        </div>
+                      )}
+                      {meta && (
+                        <span className="absolute bottom-2 right-2 rounded bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white/95 pointer-events-none">
+                          {meta.source === "webrtc-live" ? "Live stream" : "Captured"} ·{" "}
+                          {formatFrameTime(meta.capturedAt)} ET
+                        </span>
+                      )}
                     </div>
                   </article>
                 );

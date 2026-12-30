@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { Header } from "@/components/layout/header";
 import {
@@ -147,6 +147,40 @@ export default function WeatherPage() {
   const [cameraAuthRequired, setCameraAuthRequired] = useState(false);
   const [outdoorCameras, setOutdoorCameras] = useState<OutdoorCamera[]>([]);
   const [camNonce, setCamNonce] = useState<number>(0);
+  const [camRefreshing, setCamRefreshing] = useState(false);
+  const pendingCamsRef = useRef<Set<string>>(new Set());
+  const camTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (camTimeoutRef.current) clearTimeout(camTimeoutRef.current);
+    };
+  }, []);
+
+  const finishWeatherCamRefresh = (cameraId: string) => {
+    if (pendingCamsRef.current.size === 0) return;
+    pendingCamsRef.current.delete(cameraId);
+    if (pendingCamsRef.current.size === 0) {
+      if (camTimeoutRef.current) {
+        clearTimeout(camTimeoutRef.current);
+        camTimeoutRef.current = null;
+      }
+      setCamRefreshing(false);
+    }
+  };
+
+  const handleRefreshOutdoorCameras = () => {
+    if (outdoorCameras.length === 0 || camRefreshing) return;
+    pendingCamsRef.current = new Set(outdoorCameras.map((c) => c.id));
+    setCamRefreshing(true);
+    setCamNonce(Date.now());
+    if (camTimeoutRef.current) clearTimeout(camTimeoutRef.current);
+    camTimeoutRef.current = setTimeout(() => {
+      pendingCamsRef.current.clear();
+      setCamRefreshing(false);
+      camTimeoutRef.current = null;
+    }, 12_000);
+  };
 
   const loadOutdoorCameras = async () => {
     try {
@@ -319,10 +353,12 @@ export default function WeatherPage() {
                   {!cameraAuthRequired && (
                     <button
                       type="button"
-                      onClick={() => setCamNonce(Date.now())}
-                      className="inline-flex items-center gap-1 text-xs text-stone-600 hover:text-stone-900"
+                      onClick={handleRefreshOutdoorCameras}
+                      disabled={camRefreshing}
+                      className="inline-flex items-center gap-1 text-xs text-stone-600 hover:text-stone-900 disabled:opacity-60"
                     >
-                      <RefreshCw size={12} /> Refresh
+                      <RefreshCw size={12} className={camRefreshing ? "animate-spin" : ""} />{" "}
+                      {camRefreshing ? "Refreshing…" : "Refresh"}
                     </button>
                   )}
                 </div>
@@ -347,6 +383,8 @@ export default function WeatherPage() {
                             alt={`Live outdoor view from ${cam.name}`}
                             className="w-full h-full object-cover"
                             loading="lazy"
+                            onLoad={() => finishWeatherCamRefresh(cam.id)}
+                            onError={() => finishWeatherCamRefresh(cam.id)}
                           />
                         </div>
                         <div className="px-2.5 py-1.5 flex items-center justify-between text-xs text-stone-600">

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildAppSnapsNextUrl,
   isIndoorCamera,
   isValidJpegBuffer,
   shouldSendPersonAlert,
@@ -11,6 +12,32 @@ import {
   sendFreeSmsAlert,
 } from "./ring-alerts";
 import { buildLedgerInput } from "./bucky-ledger";
+
+test("buildAppSnapsNextUrl builds Ring snapshot URLs with optional freshness params", () => {
+  assert.equal(
+    buildAppSnapsNextUrl(779105068),
+    "https://app-snaps.ring.com/snapshots/next/779105068"
+  );
+  assert.equal(
+    buildAppSnapsNextUrl("779105068", { force: true }),
+    "https://app-snaps.ring.com/snapshots/next/779105068?extras=force"
+  );
+  assert.equal(
+    buildAppSnapsNextUrl(779105068, {
+      afterMs: 1798662000123.7,
+      maxWaitMs: 5000.2,
+      force: true,
+    }),
+    "https://app-snaps.ring.com/snapshots/next/779105068?after-ms=1798662000123&max-wait-ms=5000&extras=force"
+  );
+  assert.equal(
+    buildAppSnapsNextUrl(779105068, {
+      afterMs: 1798662000123,
+      maxWaitMs: 4000,
+    }),
+    "https://app-snaps.ring.com/snapshots/next/779105068?after-ms=1798662000123&max-wait-ms=4000"
+  );
+});
 
 test("isValidJpegBuffer rejects empty, short, and non-JPEG buffers", () => {
   assert.equal(isValidJpegBuffer(Buffer.alloc(0)), false);

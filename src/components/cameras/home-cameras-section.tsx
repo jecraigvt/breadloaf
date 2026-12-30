@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, BellOff, Camera, CheckCircle2, RefreshCw, ShieldCheck } from "lucide-react";
 
@@ -27,7 +27,41 @@ interface CamerasStatus {
 export function HomeCamerasSection() {
   const [status, setStatus] = useState<CamerasStatus | null>(null);
   const [nonce, setNonce] = useState<number>(0);
+  const [refreshing, setRefreshing] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const pendingRef = useRef<Set<string>>(new Set());
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    };
+  }, []);
+
+  const finishCameraRefresh = (cameraId: string) => {
+    if (pendingRef.current.size === 0) return;
+    pendingRef.current.delete(cameraId);
+    if (pendingRef.current.size === 0) {
+      if (timeoutRef.current) {
+        clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
+      setRefreshing(false);
+    }
+  };
+
+  const handleRefreshViews = () => {
+    if (!status || refreshing) return;
+    pendingRef.current = new Set(status.cameras.map((c) => c.id));
+    setRefreshing(true);
+    setNonce(Date.now());
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    timeoutRef.current = setTimeout(() => {
+      pendingRef.current.clear();
+      setRefreshing(false);
+      timeoutRef.current = null;
+    }, 12_000);
+  };
 
   const loadStatus = useCallback(async () => {
     try {
@@ -108,7 +142,8 @@ export function HomeCamerasSection() {
           {status.cameras.length > 0 && (
             <button
               type="button"
-              onClick={() => setNonce(Date.now())}
+              onClick={handleRefreshViews}
+              disabled={refreshing}
               style={{
                 display: "inline-flex",
                 alignItems: "center",
@@ -120,10 +155,11 @@ export function HomeCamerasSection() {
                 color: "var(--ink)",
                 fontSize: 12,
                 fontWeight: 500,
+                opacity: refreshing ? 0.65 : 1,
               }}
             >
-              <RefreshCw size={12} aria-hidden="true" />
-              Refresh views
+              <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} aria-hidden="true" />
+              {refreshing ? "Refreshing…" : "Refresh views"}
             </button>
           )}
         </div>
@@ -152,6 +188,8 @@ export function HomeCamerasSection() {
                     alt={`Live snapshot from ${cam.name}`}
                     className="w-full h-full object-cover"
                     loading="lazy"
+                    onLoad={() => finishCameraRefresh(cam.id)}
+                    onError={() => finishCameraRefresh(cam.id)}
                   />
                 </div>
                 <div
