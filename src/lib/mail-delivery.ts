@@ -13,6 +13,13 @@ const DAILY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 type Environment = Record<string, string | undefined>;
 type Fetch = typeof globalThis.fetch;
+export interface PropertyEmailAttachment {
+  filename: string;
+  content: Buffer;
+  contentType: "image/jpeg" | "image/png";
+  cid?: string;
+}
+
 export interface PropertyEmail {
   displayName: "Breadloaf Hill" | "Bucky at Breadloaf Hill";
   to: string | string[];
@@ -20,6 +27,7 @@ export interface PropertyEmail {
   text: string;
   html?: string;
   headers: Record<string, string>;
+  attachments?: PropertyEmailAttachment[];
 }
 
 export class MailDeliveryError extends Error {
@@ -63,11 +71,39 @@ function mailOptions(input: PropertyEmail) {
   if (!recipients.length || recipients.length > 100 || recipients.some(email => email.length > 254 || !/^[^\s@<>,;:]+@[^\s@<>,;:]+\.[^\s@<>,;:]+$/.test(email)) ||
       !["Breadloaf Hill", "Bucky at Breadloaf Hill"].includes(input.displayName) || /[\r\n]/.test(input.subject) ||
       Object.entries(input.headers).some(([name, value]) => !/^(?:Auto-Submitted|X-Breadloaf-[A-Za-z0-9-]+)$/i.test(name) || /[\r\n]/.test(value))) throw new MailDeliveryError();
-  if (Buffer.byteLength(input.subject + input.text + (input.html || "")) > MAX_MESSAGE_BYTES) throw new MailDeliveryError();
+  const attachments = input.attachments;
+  let attachmentBytes = 0;
+  if (attachments) {
+    if (!Array.isArray(attachments) || attachments.length > 3) throw new MailDeliveryError();
+    for (const attachment of attachments) {
+      if (
+        !attachment ||
+        !Buffer.isBuffer(attachment.content) ||
+        attachment.content.length === 0 ||
+        !/^[A-Za-z0-9._-]{1,120}$/.test(attachment.filename) ||
+        !/^image\/(?:jpeg|png)$/.test(attachment.contentType) ||
+        (attachment.cid !== undefined && !/^[A-Za-z0-9._@-]{1,80}$/.test(attachment.cid))
+      ) {
+        throw new MailDeliveryError();
+      }
+      attachmentBytes += attachment.content.length;
+    }
+  }
+  if (Buffer.byteLength(input.subject + input.text + (input.html || "")) + attachmentBytes > MAX_MESSAGE_BYTES) throw new MailDeliveryError();
   return {
     from: { name: input.displayName, address: PROPERTY_EMAIL_ACCOUNT },
     to: recipients.map(address => ({ address })), subject: input.subject, text: input.text, html: input.html,
     headers: input.headers, disableFileAccess: true, disableUrlAccess: true,
+    ...(attachments && attachments.length > 0
+      ? {
+          attachments: attachments.map((attachment) => ({
+            filename: attachment.filename,
+            content: attachment.content,
+            contentType: attachment.contentType,
+            ...(attachment.cid ? { cid: attachment.cid } : {}),
+          })),
+        }
+      : {}),
   };
 }
 

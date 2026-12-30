@@ -1,0 +1,257 @@
+import { prisma } from "@/lib/prisma";
+import { mailDeliveryConfigured, sendPropertyEmail } from "@/lib/mail-delivery";
+
+const DEFAULT_SANDY_PHONE = "(802) 522-0114";
+const SMS_TIMEOUT_MS = 10_000;
+
+export const CAMERA_ALERT_OPTIONS = [
+  "Contractor / plow / delivery — snooze alerts today",
+  "Unrecorded family stay — I will add to calendar",
+  "Unrecognized person — needs follow-up",
+] as const;
+
+export function normalizeUsPhoneE164(raw: string): string | null {
+  const digits = raw.replace(/\D+/g, "");
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
+  return null;
+}
+
+function siteOrigin(): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured) return configured.replace(/\/$/, "");
+  const railwayDomain = process.env.RAILWAY_PUBLIC_DOMAIN?.trim();
+  return railwayDomain ? `https://${railwayDomain}` : "https://breadloafhill.com";
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+export function formatEasternTimestamp(date: Date): string {
+  return date.toLocaleString("en-US", {
+    timeZone: "America/New_York",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  });
+}
+
+export function buildFreeSmsBody(input: {
+  cameraName: string;
+  classification: string;
+  timeEt: string;
+  paidKeyConfigured: boolean;
+  siteOrigin?: string;
+}): string {
+  const label = input.classification === "vehicle" ? "vehicle activity" : "a person";
+  if (!input.paidKeyConfigured) {
+    // Textbelt's free tier (key="textbelt") rejects messages containing URLs or domain names.
+    return `Breadloaf Hill Alert: ${input.cameraName} spotted ${label} (${input.timeEt}) with no stay on the calendar. Check your email or the Ring app for the camera photo.`;
+  }
+  const base = (input.siteOrigin || siteOrigin()).replace(/\/$/, "");
+  return `Breadloaf Hill Alert: ${input.cameraName} spotted ${label} (${input.timeEt}) with no stay on the calendar. View snapshot: ${base}/cameras`;
+}
+
+export async function sendFreeSmsAlert(
+  input: {
+    phone: string;
+    message: string;
+    apiKey?: string;
+  },
+  options: { fetchImpl?: typeof globalThis.fetch } = {}
+): Promise<{ sent: boolean; quotaRemaining?: number; error?: string }> {
+  const normalizedPhone = normalizeUsPhoneE164(input.phone);
+  if (!normalizedPhone) {
+    return { sent: false, error: "Invalid US phone number" };
+  }
+  const fetcher = options.fetchImpl || globalThis.fetch;
+  const key = (input.apiKey ?? process.env.TEXTBELT_API_KEY)?.trim() || "textbelt";
+
+  try {
+    const response = await fetcher("https://textbelt.com/text", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        phone: normalizedPhone,
+        message: input.message,
+        key,
+      }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(SMS_TIMEOUT_MS),
+    });
+    const data = (await response.json().catch(() => null)) as {
+      success?: boolean;
+      quotaRemaining?: number;
+      error?: string;
+    } | null;
+    if (!response.ok || !data?.success) {
+      return {
+        sent: false,
+        quotaRemaining: typeof data?.quotaRemaining === "number" ? data.quotaRemaining : undefined,
+        error: data?.error || `HTTP ${response.status}`,
+      };
+    }
+    return {
+      sent: true,
+      quotaRemaining: typeof data.quotaRemaining === "number" ? data.quotaRemaining : undefined,
+    };
+  } catch (error) {
+    return {
+      sent: false,
+      error: error instanceof Error ? error.message : "SMS delivery failed",
+    };
+  }
+}
+
+export async function resolveSandyContact(): Promise<{
+  phone: string | null;
+  emailList: string[];
+}> {
+  const member = await prisma.familyMember
+    .findFirst({
+      where: {
+        OR: [
+          { displayName: { equals: "Sandy", mode: "insensitive" } },
+          { name: { equals: "Sandy", mode: "insensitive" } },
+          { name: { startsWith: "Sandy ", mode: "insensitive" } },
+        ],
+      },
+      select: { email: true, phone: true },
+    })
+    .catch(() => null);
+
+  const rawPhone =
+    process.env.RING_ALERT_PHONE?.trim() ||
+    member?.phone?.trim() ||
+    DEFAULT_SANDY_PHONE;
+  const phone = normalizeUsPhoneE164(rawPhone);
+
+  const envEmail = process.env.RING_ALERT_EMAIL?.trim();
+  if (envEmail) {
+    const parsed = envEmail
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean);
+    if (parsed.length > 0) return { phone, emailList: parsed };
+  }
+
+  if (member?.email?.trim()) {
+    return { phone, emailList: [member.email.trim().toLowerCase()] };
+  }
+
+  const fallback = (process.env.BUCKY_NOTIFICATION_EMAILS || "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return { phone, emailList: fallback };
+}
+
+export async function sendSandyCameraAlert(input: {
+  event: {
+    id: string;
+    cameraName: string;
+    classification: string;
+    summary: string;
+    createdAt: Date;
+    clipPath?: string | null;
+  };
+  snapshotBuffer: Buffer;
+}): Promise<{ channels: string[]; questionId: string }> {
+  const timeEt = formatEasternTimestamp(input.event.createdAt);
+  const origin = siteOrigin();
+  const camerasUrl = `${origin}/cameras`;
+  const questionsUrl = `${origin}/assistant?tab=questions`;
+
+  const question = await prisma.buckyQuestion.create({
+    data: {
+      question: `Do you recognize this ${input.event.classification} at ${input.event.cameraName} (${timeEt})?`,
+      context: `No stay is on the Breadloaf Hill calendar right now.\n\nCamera observation: ${input.event.summary}\n\nIf this is a contractor, plow, or delivery, tap snooze to pause alerts for the rest of the day.`,
+      targetPerson: "Sandy",
+      questionType: "camera_alert",
+      sourceType: "camera_event",
+      sourceId: input.event.id,
+      sourceLabel: `${input.event.cameraName} · ${timeEt}`,
+      options: [...CAMERA_ALERT_OPTIONS],
+    },
+  });
+
+  const channels: string[] = [];
+  const { phone, emailList } = await resolveSandyContact();
+  const paidKeyConfigured = Boolean(process.env.TEXTBELT_API_KEY?.trim());
+
+  if (phone) {
+    const smsText = buildFreeSmsBody({
+      cameraName: input.event.cameraName,
+      classification: input.event.classification,
+      timeEt,
+      paidKeyConfigured,
+      siteOrigin: origin,
+    });
+    const smsResult = await sendFreeSmsAlert({ phone, message: smsText });
+    if (smsResult.sent) {
+      channels.push("sms");
+      console.log(`[Ring Alerts] SMS sent to Sandy (quota remaining: ${smsResult.quotaRemaining ?? "unknown"})`);
+    } else {
+      console.warn(`[Ring Alerts] SMS skipped/failed: ${smsResult.error}`);
+    }
+  }
+
+  if (mailDeliveryConfigured() && emailList.length > 0) {
+    try {
+      const safeName = escapeHtml(input.event.cameraName);
+      const safeTime = escapeHtml(timeEt);
+      const safeSummary = escapeHtml(input.event.summary);
+      const hasClipNote = input.event.clipPath
+        ? " A 12-second video clip is saved on Breadloaf Hill."
+        : "";
+      await sendPropertyEmail({
+        displayName: "Breadloaf Hill",
+        to: emailList,
+        subject: `Breadloaf Hill Camera Alert: ${input.event.cameraName} (${timeEt})`,
+        text: [
+          "Hi Sandy,",
+          "",
+          `${input.event.cameraName} detected ${input.event.classification} activity on ${timeEt} while no stay is on the Breadloaf Hill calendar.`,
+          "",
+          `What the camera saw: ${input.event.summary}${hasClipNote}`,
+          "",
+          `View the camera archive & clip: ${camerasUrl}`,
+          `Answer or snooze alerts for today: ${questionsUrl}`,
+        ].join("\n"),
+        html: [
+          `<p>Hi Sandy,</p>`,
+          `<p><strong>${safeName}</strong> detected <strong>${escapeHtml(input.event.classification)}</strong> activity on ${safeTime} while no stay is on the Breadloaf Hill calendar.</p>`,
+          `<p><strong>What the camera saw:</strong> ${safeSummary}${escapeHtml(hasClipNote)}</p>`,
+          `<p><img src="cid:camera-snapshot" alt="Snapshot from ${safeName}" style="max-width:100%;border-radius:8px;border:1px solid #d6d3d1" /></p>`,
+          `<p><a href="${camerasUrl}">Open Property Cameras &amp; Archive</a> &middot; <a href="${questionsUrl}">Respond or Snooze Alerts Today</a></p>`,
+        ].join("\n"),
+        headers: {
+          "Auto-Submitted": "auto-generated",
+          "X-Breadloaf-Notification": "camera-alert",
+        },
+        attachments: [
+          {
+            filename: "camera-snapshot.jpg",
+            content: input.snapshotBuffer,
+            contentType: "image/jpeg",
+            cid: "camera-snapshot",
+          },
+        ],
+      });
+      channels.push("email");
+      console.log(`[Ring Alerts] Email with snapshot sent to ${emailList.length} recipient(s)`);
+    } catch (error) {
+      console.error("[Ring Alerts] Email alert failed:", error);
+    }
+  }
+
+  return { channels, questionId: question.id };
+}

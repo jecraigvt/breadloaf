@@ -139,6 +139,19 @@ export async function PATCH(
     afterState: { answer, answeredBy, memoryId: promoted.memory.id },
   });
 
+  if (
+    existing.questionType === "camera_alert" &&
+    /\b(snooze|contractor|plow|delivery|ignore\s+today)\b/i.test(answer)
+  ) {
+    const snoozedUntil = new Date(Date.now() + 14 * 60 * 60 * 1000);
+    await prisma.ringConnection
+      .updateMany({
+        where: { id: "default" },
+        data: { snoozedUntil },
+      })
+      .catch((err) => console.error("Failed to snooze camera alerts:", err));
+  }
+
   let buckyResponse: string | null = null;
   let processingError = !memoryIndexed;
   try { if (promoted.memory.accessScope === "family") {

@@ -53,7 +53,9 @@ interface LedgerEntry {
 }
 
 function sourceLink(sourceType: string | null, sourceId: string | null) {
-  return sourceType === "document" && sourceId ? `/documents/${sourceId}` : null;
+  if (sourceType === "document" && sourceId) return `/documents/${sourceId}`;
+  if (sourceType === "camera_event") return "/cameras";
+  return null;
 }
 
 export function BuckyQuestionsPanel({ onCountChange }: { onCountChange: (count: number) => void }) {
@@ -215,6 +217,16 @@ export function BuckyQuestionsPanel({ onCountChange }: { onCountChange: (count: 
                     <CircleHelp size={18} className="mt-0.5 flex-shrink-0 text-amber-600" />
                     <div className="min-w-0 flex-1">
                       <h3 className="text-sm font-semibold text-stone-800">{question.question}</h3>
+                      {question.sourceType === "camera_event" && question.sourceId && (
+                        <div className="mt-2 overflow-hidden rounded-lg border border-stone-200 bg-stone-900">
+                          <img
+                            src={`/api/cameras/events/${question.sourceId}/media?kind=snapshot`}
+                            alt={question.sourceLabel || "Camera event snapshot"}
+                            className="w-full max-h-56 object-cover"
+                            loading="lazy"
+                          />
+                        </div>
+                      )}
                       {question.context && <p className="mt-1.5 whitespace-pre-line text-xs leading-5 text-stone-600">{question.context}</p>}
                       <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-stone-400">
                         {question.targetPerson && <span>For {question.targetPerson}</span>}

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import Link from "next/link";
 import { Header } from "@/components/layout/header";
 import {
   Thermometer,
@@ -17,7 +18,15 @@ import {
   RefreshCw,
   ArrowDown,
   ArrowUp,
+  Camera,
 } from "lucide-react";
+
+interface OutdoorCamera {
+  id: string;
+  name: string;
+  indoor: boolean;
+  isOffline: boolean;
+}
 
 interface CurrentWeather {
   temperature_2m: number;
@@ -135,6 +144,26 @@ export default function WeatherPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const [cameraAuthRequired, setCameraAuthRequired] = useState(false);
+  const [outdoorCameras, setOutdoorCameras] = useState<OutdoorCamera[]>([]);
+  const [camNonce, setCamNonce] = useState<number>(0);
+
+  const loadOutdoorCameras = async () => {
+    try {
+      const res = await fetch("/api/cameras", { cache: "no-store" });
+      if (res.status === 401) {
+        setCameraAuthRequired(true);
+        setOutdoorCameras([]);
+        return;
+      }
+      if (!res.ok) return;
+      const data = (await res.json()) as { cameras?: OutdoorCamera[] };
+      setCameraAuthRequired(false);
+      setOutdoorCameras((data.cameras || []).filter((cam) => !cam.indoor));
+    } catch {
+      // Leave weather page usable even if camera status is unreachable
+    }
+  };
 
   const fetchWeather = async () => {
     setLoading(true);
@@ -153,6 +182,7 @@ export default function WeatherPage() {
 
   useEffect(() => {
     fetchWeather();
+    void loadOutdoorCameras();
   }, []);
 
   const currentInfo = weather
@@ -275,6 +305,66 @@ export default function WeatherPage() {
                     {weather.daily.precipitation_sum[0]}&quot;
                   </span>
                 </div>
+              </div>
+            )}
+
+            {/* Live on the Hill — outdoor cameras only (signed-in family) */}
+            {(cameraAuthRequired || outdoorCameras.length > 0) && (
+              <div className="bg-white rounded-xl border border-stone-200 p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-semibold text-stone-800 text-sm flex items-center gap-2">
+                    <Camera size={16} className="text-green-700" />
+                    Live on the Hill
+                  </h2>
+                  {!cameraAuthRequired && (
+                    <button
+                      type="button"
+                      onClick={() => setCamNonce(Date.now())}
+                      className="inline-flex items-center gap-1 text-xs text-stone-600 hover:text-stone-900"
+                    >
+                      <RefreshCw size={12} /> Refresh
+                    </button>
+                  )}
+                </div>
+
+                {cameraAuthRequired ? (
+                  <p className="text-xs text-stone-600">
+                    <Link href="/login?from=/cameras" className="text-green-700 font-medium underline">
+                      Sign in to view live driveway &amp; forest camera views →
+                    </Link>
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {outdoorCameras.map((cam) => (
+                      <div key={cam.id} className="overflow-hidden rounded-lg border border-stone-200">
+                        <div className="bg-stone-900 aspect-video">
+                          <img
+                            src={
+                              camNonce
+                                ? `/api/cameras/${cam.id}/snapshot?refresh=1&t=${camNonce}`
+                                : `/api/cameras/${cam.id}/snapshot`
+                            }
+                            alt={`Live outdoor view from ${cam.name}`}
+                            className="w-full h-full object-cover"
+                            loading="lazy"
+                          />
+                        </div>
+                        <div className="px-2.5 py-1.5 flex items-center justify-between text-xs text-stone-600">
+                          <span className="font-medium text-stone-800">{cam.name}</span>
+                          <span className={cam.isOffline ? "text-red-600" : "text-green-700"}>
+                            {cam.isOffline ? "Offline" : "Outdoor"}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                    <Link
+                      href="/cameras"
+                      className="inline-block text-xs font-medium text-green-700 hover:underline"
+                    >
+                      All cameras &amp; wildlife archive →
+                    </Link>
+                  </div>
+                )}
               </div>
             )}
 

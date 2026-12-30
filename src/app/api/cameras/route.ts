@@ -1,0 +1,65 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import {
+  ensureRingMotionWatcher,
+  listCamerasStatus,
+  saveManualSnapshot,
+} from "@/lib/ring-cameras";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET() {
+  ensureRingMotionWatcher();
+  const status = await listCamerasStatus();
+  return NextResponse.json(status, {
+    headers: { "Cache-Control": "private, no-store" },
+  });
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = (await request.json()) as {
+      action?: string;
+      hours?: number;
+      cameraId?: string;
+    };
+
+    if (body.action === "snooze") {
+      const hoursRaw = Number(body.hours ?? 14);
+      const hours = Number.isFinite(hoursRaw)
+        ? Math.min(Math.max(hoursRaw, 1), 168)
+        : 14;
+      const snoozedUntil = new Date(Date.now() + hours * 60 * 60 * 1000);
+      await prisma.ringConnection.updateMany({
+        where: { id: "default" },
+        data: { snoozedUntil },
+      });
+      return NextResponse.json({ snoozedUntil: snoozedUntil.toISOString() });
+    }
+
+    if (body.action === "unsnooze") {
+      await prisma.ringConnection.updateMany({
+        where: { id: "default" },
+        data: { snoozedUntil: null },
+      });
+      return NextResponse.json({ snoozedUntil: null });
+    }
+
+    if (body.action === "save_snapshot") {
+      const cameraId = String(body.cameraId || "").trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(cameraId)) {
+        return NextResponse.json({ error: "Valid cameraId required" }, { status: 400 });
+      }
+      const event = await saveManualSnapshot(cameraId);
+      return NextResponse.json({ event }, { status: 201 });
+    }
+
+    return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Camera action failed" },
+      { status: 500 }
+    );
+  }
+}

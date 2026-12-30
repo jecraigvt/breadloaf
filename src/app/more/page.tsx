@@ -19,6 +19,7 @@ const DESTINATIONS: Destination[] = [
   { name: "Dinners", sub: "Who's cooking tonight", href: "/dinners" },
   { name: "Local Guide", sub: "Swims, hikes, and restaurants", href: "/guide" },
   { name: "Weather", sub: "Forecast on the hill", href: "/weather" },
+  { name: "Property Cameras", sub: "Live views, wildlife archive, and vacant-house watch", href: "/cameras" },
   { name: "Expense Ledger", sub: "Recorded spending and who paid", href: "/expenses" },
   { name: "Family Album", sub: "Family photographs on iCloud", href: ICLOUD_ALBUM, external: true },
   { name: "History of the Hill", sub: "The family’s vision and the records of its beginnings", href: "/history" },

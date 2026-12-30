@@ -59,6 +59,7 @@
     "react-dropzone": "^15.0.0",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
+    "ring-client-api": "^15.0.1",
     "sharp": "0.35.5",
     "tailwind-merge": "^3.5.0",
     "word-extractor": "^1.0.4",

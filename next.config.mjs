@@ -2,7 +2,7 @@
 const nextConfig = {
   // unzipper lazily loads its optional S3 SDK; the installed Node package is
   // used by ExcelJS without bundling that unused optional adapter.
-  serverExternalPackages: ["pdfjs-dist", "@napi-rs/canvas", "@prisma/client", "sharp", "unzipper"],
+  serverExternalPackages: ["pdfjs-dist", "@napi-rs/canvas", "@prisma/client", "sharp", "unzipper", "ring-client-api", "@eneris/push-receiver", "werift", "undici"],
   images: { localPatterns: [{ pathname: "/photos/**" }, { pathname: "/icon-*.png" }, { pathname: "/apple-touch-icon.png" }] },
   async redirects() {
     // Keep old www bookmarks on the same origin as sign-in links and forms.

@@ -736,3 +736,38 @@ model ArchiveBackupState {
   latestReceipt  Json?
   updatedAt      DateTime  @updatedAt
 }
+
+model RingConnection {
+  id                String    @id @default("default")
+  refreshToken      String
+  seedTokenHash     String?
+  pushCredentials   Json?
+  snoozedUntil      DateTime?
+  lastPersonAlertAt DateTime?
+  lastConnectedAt   DateTime?
+  lastError         String?
+  updatedAt         DateTime  @updatedAt
+}
+
+model CameraEvent {
+  id             String   @id @default(cuid())
+  cameraId       String
+  cameraName     String
+  trigger        String   @default("motion") // motion, manual, bucky
+  classification String   // person, vehicle, wildlife, clear, snapshot
+  species        String?
+  summary        String
+  confidence     Float    @default(0)
+  snapshotPath   String
+  clipPath       String?
+  stayActive     Boolean  @default(false)
+  alertSent      Boolean  @default(false)
+  alertChannels  String?
+  questionId     String?
+  pinned         Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  @@index([classification, createdAt])
+  @@index([cameraId, createdAt])
+  @@index([createdAt])
+}

@@ -27,6 +27,7 @@ export interface ToolAuditMetadata {
 }
 
 const REVERSIBLE_ACTIONS = new Set(["set_document_category", "update_position", "background_document_analysis"]);
+const READ_ONLY_TOOLS = new Set(["check_cameras", "get_background_work_status"]);
 
 export function isUndoSupportedAction(actionType: string): boolean {
   return REVERSIBLE_ACTIONS.has(actionType);
@@ -115,6 +116,7 @@ export function buildLedgerInput(
   initiatedBy?: string
 ): LedgerInput | null {
   if (result.success !== true) return null;
+  if (READ_ONLY_TOOLS.has(toolName)) return null;
 
   const audit = result._audit as ToolAuditMetadata | undefined;
   const publicResult = stripToolAuditMetadata(result);

@@ -184,3 +184,49 @@ test("one shared daily reservation precedes real provider work and failed sends 
     reserveAttempt: async limit => { assert.equal(limit, 25); return true; } });
   await assert.rejects(sendPropertyEmail(message, { env: { ...oauth, GMAIL_SEND_DAILY_BUDGET: "101" }, fetch: limited.fetcher, reserveAttempt }), MailDeliveryError);
 });
+
+test("inline JPEG attachments are validated and included in Gmail MIME output", async () => {
+  const fake = provider();
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  await sendPropertyEmail(
+    {
+      ...message,
+      html: '<p>Snapshot:</p><img src="cid:camera-snapshot" />',
+      attachments: [
+        {
+          filename: "camera-snapshot.jpg",
+          content: jpeg,
+          contentType: "image/jpeg",
+          cid: "camera-snapshot",
+        },
+      ],
+    },
+    { env: oauth, fetch: fake.fetcher, reserveAttempt }
+  );
+  assert.equal(fake.raw.length, 1);
+  const parsed = await simpleParser(fake.raw[0]);
+  assert.equal(parsed.attachments.length, 1);
+  assert.equal(parsed.attachments[0].filename, "camera-snapshot.jpg");
+  assert.equal(parsed.attachments[0].contentType, "image/jpeg");
+  assert.equal(parsed.attachments[0].cid, "camera-snapshot");
+  assert.deepEqual(parsed.attachments[0].content, jpeg);
+
+  const badFake = provider();
+  await assert.rejects(
+    sendPropertyEmail(
+      {
+        ...message,
+        attachments: [
+          {
+            filename: "../evil.jpg",
+            content: jpeg,
+            contentType: "image/jpeg",
+          },
+        ],
+      },
+      { env: oauth, fetch: badFake.fetcher, reserveAttempt }
+    ),
+    MailDeliveryError
+  );
+  assert.equal(badFake.raw.length, 0);
+});

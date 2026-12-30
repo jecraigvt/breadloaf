@@ -1,0 +1,32 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getLiveCameraSnapshot } from "@/lib/ring-cameras";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET(
+  request: NextRequest,
+  { params }: { params: Promise<{ cameraId: string }> }
+) {
+  const { cameraId } = await params;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(cameraId)) {
+    return NextResponse.json({ error: "Invalid camera ID" }, { status: 400 });
+  }
+
+  try {
+    const forceRefresh = request.nextUrl.searchParams.get("refresh") === "1";
+    const buffer = await getLiveCameraSnapshot(cameraId, { forceRefresh });
+    return new NextResponse(new Uint8Array(buffer), {
+      headers: {
+        "Content-Type": "image/jpeg",
+        "Content-Length": String(buffer.length),
+        "Cache-Control": "private, no-store",
+      },
+    });
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Snapshot unavailable" },
+      { status: 503 }
+    );
+  }
+}

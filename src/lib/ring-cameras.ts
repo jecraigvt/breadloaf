@@ -1,0 +1,925 @@
+import { execFile } from "node:child_process";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import { zodTextFormat } from "openai/helpers/zod";
+import { z } from "zod";
+import type { Prisma } from "@prisma/client";
+import type { RingApi, RingCamera } from "ring-client-api";
+import { prisma } from "@/lib/prisma";
+import { sha256 } from "@/lib/archive-integrity";
+import { getOpenAIClient, withRetry } from "@/lib/openai-client";
+import { MODELS } from "@/lib/ai-models";
+import { propertyTodayDateKey } from "@/lib/maintenance-contract";
+import { generateId } from "@/lib/utils";
+import { sendSandyCameraAlert } from "@/lib/ring-alerts";
+
+const execFileAsync = promisify(execFile);
+
+const UPLOADS_DIR = path.join(process.cwd(), "public", "uploads");
+const RING_CONNECTION_ID = "default";
+const RING_SYSTEM_ID = "breadloaf-hill-hub";
+const RING_DISPLAY_NAME = "Breadloaf Hill Hub";
+const SNAPSHOT_CACHE_MS = 45_000;
+const MOTION_DEBOUNCE_MS = 60_000;
+const DEFAULT_ALERT_COOLDOWN_MINUTES = 90;
+const CLIP_DURATION_SECONDS = 12;
+const CLIP_TIMEOUT_MS = 28_000;
+const RETENTION_DAYS = 60;
+const PRUNE_INTERVAL_MS = 12 * 60 * 60 * 1000;
+
+const INDOOR_NAME_PATTERN =
+  /\b(great\s*room|living|kitchen|indoor|interior|bedroom|loft|hallway|basement)\b/i;
+const OUTDOOR_NAME_PATTERN =
+  /\b(driveway|flood|annex|anex|forest|meadow|front|porch|barn|woods|exterior|outdoor)\b/i;
+
+const KNOWN_CAMERA_KINDS = new Set([
+  "doorbot",
+  "doorbell",
+  "doorbell_v3",
+  "doorbell_v4",
+  "doorbell_v5",
+  "doorbell_scallop",
+  "doorbell_scallop_lite",
+  "doorbell_graham_cracker",
+  "lpd_v1",
+  "lpd_v2",
+  "lpd_v4",
+  "jbox_v1",
+  "cocoa_doorbell",
+  "cocoa_doorbell_v2",
+  "cocoa_doorbell_v3",
+  "stickup_cam",
+  "stickup_cam_v3",
+  "stickup_cam_v4",
+  "stickup_cam_elite",
+  "stickup_cam_lunar",
+  "stickup_cam_mini",
+  "stickup_cam_mini_v2",
+  "stickup_cam_mini_v3",
+  "stickup_cam_long_fin",
+  "cocoa_camera",
+  "cocoa_spotlight",
+  "cocoa_floodlight",
+  "floodlight_v2",
+  "floodlight_pro",
+  "spotlightw_v2",
+  "spotlightb_v2",
+  "hp_cam_v1",
+  "hp_cam_v2",
+  "osprey_floodlight",
+  "onvif_camera",
+]);
+
+const DOORBOT_KIND_PATTERN = /^(doorbot|doorbell|lpd|jbox|cocoa_doorbell)/;
+
+const MotionAnalysisSchema = z.object({
+  classification: z.enum(["person", "vehicle", "wildlife", "clear"]),
+  species: z.string().nullable(),
+  summary: z.string(),
+  confidence: z.number().min(0).max(1),
+});
+
+export type MotionAnalysis = z.infer<typeof MotionAnalysisSchema>;
+
+export interface CameraInfo {
+  id: string;
+  name: string;
+  kind: string;
+  model: string;
+  indoor: boolean;
+  isOffline: boolean;
+  powerMode: "wired" | "battery" | "unknown";
+}
+
+interface SnapshotCacheEntry {
+  buffer: Buffer;
+  fetchedAt: number;
+}
+
+interface RingGlobalState {
+  api: RingApi | null;
+  initPromise: Promise<RingApi | null> | null;
+  camerasById: Map<string, RingCamera>;
+  cameraInfos: CameraInfo[];
+  snapshotCache: Map<string, SnapshotCacheEntry>;
+  inFlightSnapshots: Map<string, Promise<Buffer>>;
+  motionDebounce: Map<string, number>;
+  subscribedCameraIds: Set<number>;
+  pushRegisteredSharedIds: Set<number>;
+  watcherStarted: boolean;
+  lastPrunedAt: number;
+  ffmpegAvailable: boolean | null;
+  lastError: string | null;
+}
+
+const globalForRing = globalThis as unknown as {
+  __breadloafRingState?: RingGlobalState;
+};
+
+function state(): RingGlobalState {
+  if (!globalForRing.__breadloafRingState) {
+    globalForRing.__breadloafRingState = {
+      api: null,
+      initPromise: null,
+      camerasById: new Map(),
+      cameraInfos: [],
+      snapshotCache: new Map(),
+      inFlightSnapshots: new Map(),
+      motionDebounce: new Map(),
+      subscribedCameraIds: new Set(),
+      pushRegisteredSharedIds: new Set(),
+      watcherStarted: false,
+      lastPrunedAt: 0,
+      ffmpegAvailable: null,
+      lastError: null,
+    };
+  }
+  return globalForRing.__breadloafRingState;
+}
+
+// ─── Pure helpers (unit-tested) ──────────────────────────────────
+
+export function isIndoorCamera(input: { name: string; kind?: string }): boolean {
+  if (INDOOR_NAME_PATTERN.test(input.name)) return true;
+  if (OUTDOOR_NAME_PATTERN.test(input.name)) return false;
+  return Boolean(input.kind && input.kind.toLowerCase().includes("mini"));
+}
+
+export function shouldSendPersonAlert(input: {
+  classification: string;
+  confidence: number;
+  stayActive: boolean;
+  snoozedUntil: Date | null | undefined;
+  lastPersonAlertAt: Date | null | undefined;
+  now?: Date;
+  cooldownMinutes?: number;
+}): boolean {
+  if (input.stayActive) return false;
+  if (input.classification !== "person" && input.classification !== "vehicle") {
+    return false;
+  }
+  if (input.confidence < 0.55) return false;
+  const now = input.now ?? new Date();
+  if (input.snoozedUntil && input.snoozedUntil.getTime() > now.getTime()) {
+    return false;
+  }
+  const cooldownMs = (input.cooldownMinutes ?? DEFAULT_ALERT_COOLDOWN_MINUTES) * 60_000;
+  if (
+    input.lastPersonAlertAt &&
+    now.getTime() - input.lastPersonAlertAt.getTime() < cooldownMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
+// ─── Configuration & Calendar checks ────────────────────────────
+
+export function ringConfigured(): boolean {
+  return Boolean(process.env.RING_REFRESH_TOKEN?.trim());
+}
+
+export async function hasActiveStayNow(now = new Date()): Promise<boolean> {
+  const todayKey = propertyTodayDateKey(now);
+  const startOfDay = new Date(`${todayKey}T00:00:00.000Z`);
+  const endOfDay = new Date(`${todayKey}T23:59:59.999Z`);
+  const stay = await prisma.stay.findFirst({
+    where: {
+      checkIn: { lte: endOfDay },
+      checkOut: { gte: startOfDay },
+      NOT: { status: { equals: "cancelled", mode: "insensitive" } },
+    },
+    select: { id: true },
+  });
+  return Boolean(stay);
+}
+
+async function loadRingAuthState(): Promise<{
+  refreshToken: string;
+  pushCredentials: unknown;
+} | null> {
+  const envToken = process.env.RING_REFRESH_TOKEN?.trim() || "";
+  const envHash = envToken ? sha256(Buffer.from(envToken, "utf8")) : null;
+
+  const existing = await prisma.ringConnection
+    .findUnique({ where: { id: RING_CONNECTION_ID } })
+    .catch(() => null);
+
+  if (existing && (!envHash || existing.seedTokenHash === envHash)) {
+    return {
+      refreshToken: existing.refreshToken,
+      pushCredentials: existing.pushCredentials,
+    };
+  }
+
+  if (!envToken) return null;
+
+  await prisma.ringConnection
+    .upsert({
+      where: { id: RING_CONNECTION_ID },
+      create: {
+        id: RING_CONNECTION_ID,
+        refreshToken: envToken,
+        seedTokenHash: envHash,
+      },
+      update: {
+        refreshToken: envToken,
+        seedTokenHash: envHash,
+        lastError: null,
+      },
+    })
+    .catch((err) => {
+      console.error("[Ring] Failed to seed RingConnection row:", err);
+    });
+
+  return { refreshToken: envToken, pushCredentials: null };
+}
+
+async function persistRotatedToken(newRefreshToken: string): Promise<void> {
+  const envToken = process.env.RING_REFRESH_TOKEN?.trim() || "";
+  const envHash = envToken ? sha256(Buffer.from(envToken, "utf8")) : null;
+  await prisma.ringConnection
+    .upsert({
+      where: { id: RING_CONNECTION_ID },
+      create: {
+        id: RING_CONNECTION_ID,
+        refreshToken: newRefreshToken,
+        seedTokenHash: envHash,
+      },
+      update: {
+        refreshToken: newRefreshToken,
+      },
+    })
+    .catch((err) => {
+      console.error("[Ring] Failed to persist rotated refresh token:", err);
+    });
+}
+
+async function persistPushCredentials(credentials: unknown): Promise<void> {
+  if (!credentials) return;
+  await prisma.ringConnection
+    .update({
+      where: { id: RING_CONNECTION_ID },
+      data: { pushCredentials: credentials as Prisma.InputJsonValue },
+    })
+    .catch((err) => {
+      console.error("[Ring] Failed to persist push credentials:", err);
+    });
+}
+
+function normalizePowerMode(cam: RingCamera): CameraInfo["powerMode"] {
+  const raw = cam.data?.settings?.power_mode;
+  if (raw === "wired") return "wired";
+  if (raw === "battery") return "battery";
+  if (cam.operatingOnBattery) return "battery";
+  return cam.hasBattery ? "unknown" : "wired";
+}
+
+function toCameraInfo(cam: RingCamera): CameraInfo {
+  const kind = String((cam.data as { kind?: string })?.kind || cam.deviceType || "camera");
+  return {
+    id: String(cam.id),
+    name: cam.name || `Camera ${cam.id}`,
+    kind,
+    model: cam.model || kind,
+    indoor: isIndoorCamera({ name: cam.name || "", kind }),
+    isOffline: Boolean(cam.isOffline),
+    powerMode: normalizePowerMode(cam),
+  };
+}
+
+function looksLikeCameraKind(kind: string): boolean {
+  if (!kind) return false;
+  if (KNOWN_CAMERA_KINDS.has(kind)) return true;
+  if (kind.startsWith("chime") || kind.startsWith("intercom") || kind.includes("bridge")) {
+    return false;
+  }
+  return /cam|doorbell|doorbot|floodlight|spotlight/i.test(kind);
+}
+
+interface V3DeviceRaw {
+  id: number;
+  kind?: string;
+  description?: string;
+  location_id?: string;
+  owned?: boolean;
+  settings?: Record<string, unknown>;
+  battery_life?: number | string | null;
+  health?: { battery_percentage?: number | string | null } & Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+async function discoverCameras(api: RingApi): Promise<RingCamera[]> {
+  const s = state();
+  const { RingCamera: RingCameraCtor } = await import("ring-client-api");
+
+  let ownedCameras: RingCamera[] = [];
+  try {
+    ownedCameras = await api.getCameras();
+  } catch (err) {
+    console.warn("[Ring] Legacy getCameras() failed, trying v3 discovery:", err);
+  }
+
+  const knownIds = new Set<number>(ownedCameras.map((c) => c.id));
+  const sharedOnly: RingCamera[] = [];
+
+  try {
+    const devResp = await api.restClient.request<{ devices?: V3DeviceRaw[] }>({
+      url: "https://api.ring.com/device_info/v3/devices",
+      timeout: 15_000,
+    });
+    const devices = devResp?.devices || [];
+    for (const raw of devices) {
+      if (!raw || typeof raw.id !== "number") continue;
+      if (knownIds.has(raw.id)) continue;
+      const kind = String(raw.kind || "");
+      if (!looksLikeCameraKind(kind)) continue;
+
+      const normalized: V3DeviceRaw = {
+        ...raw,
+        settings: raw.settings || {},
+      };
+      if (
+        (normalized.battery_life === undefined || normalized.battery_life === null) &&
+        normalized.health?.battery_percentage !== undefined &&
+        normalized.health?.battery_percentage !== null
+      ) {
+        const pct = Number(normalized.health.battery_percentage);
+        if (Number.isFinite(pct)) normalized.battery_life = pct;
+      }
+
+      const isDoorbot = DOORBOT_KIND_PATTERN.test(kind);
+      const cam = new RingCameraCtor(
+        normalized as unknown as ConstructorParameters<typeof RingCameraCtor>[0],
+        isDoorbot,
+        api.restClient,
+        false
+      );
+      sharedOnly.push(cam);
+      knownIds.add(raw.id);
+    }
+  } catch (err) {
+    console.warn("[Ring] v3 device_info discovery failed:", err);
+  }
+
+  const allCameras = [...ownedCameras, ...sharedOnly];
+  s.camerasById = new Map(allCameras.map((c) => [String(c.id), c]));
+  s.cameraInfos = allCameras.map(toCameraInfo);
+
+  const unregisteredShared = sharedOnly.filter(
+    (c) => !s.pushRegisteredSharedIds.has(c.id)
+  );
+  if (unregisteredShared.length > 0) {
+    try {
+      const apiInternal = api as unknown as {
+        registerPushReceiver?: (cams: RingCamera[], intercoms: unknown[]) => Promise<void>;
+      };
+      if (typeof apiInternal.registerPushReceiver === "function") {
+        await apiInternal.registerPushReceiver(unregisteredShared, []);
+        for (const c of unregisteredShared) s.pushRegisteredSharedIds.add(c.id);
+        console.log(
+          `[Ring] Registered push receiver for ${unregisteredShared.length} shared v3 camera(s)`
+        );
+      }
+    } catch (err) {
+      console.error("[Ring] Failed to register push receiver for shared cameras:", err);
+    }
+  }
+
+  for (const cam of allCameras) {
+    if (s.subscribedCameraIds.has(cam.id)) continue;
+    s.subscribedCameraIds.add(cam.id);
+
+    cam.subscribeToMotionEvents().catch((err) => {
+      console.warn(`[Ring] Motion subscribe failed for ${cam.name}:`, err);
+    });
+
+    cam.onMotionStarted.subscribe(() => {
+      void handleCameraMotion(cam).catch((err) => {
+        console.error(`[Ring] Motion handler failed for ${cam.name}:`, err);
+      });
+    });
+  }
+
+  return allCameras;
+}
+
+async function getRingApi(): Promise<RingApi | null> {
+  const s = state();
+  if (s.api) return s.api;
+  if (s.initPromise) return s.initPromise;
+
+  s.initPromise = (async () => {
+    try {
+      const auth = await loadRingAuthState();
+      if (!auth) {
+        s.lastError = "RING_REFRESH_TOKEN is not configured";
+        return null;
+      }
+
+      const { RingApi: RingApiCtor } = await import("ring-client-api");
+      const api = new RingApiCtor({
+        refreshToken: auth.refreshToken,
+        systemId: RING_SYSTEM_ID,
+        controlCenterDisplayName: RING_DISPLAY_NAME,
+      });
+
+      if (auth.pushCredentials) {
+        const rc = api.restClient as unknown as {
+          _internalOnly_pushNotificationCredentials?: unknown;
+        };
+        rc._internalOnly_pushNotificationCredentials = auth.pushCredentials;
+      }
+
+      api.onRefreshTokenUpdated.subscribe(({ newRefreshToken }) => {
+        void persistRotatedToken(newRefreshToken);
+        const rc = api.restClient as unknown as {
+          _internalOnly_pushNotificationCredentials?: unknown;
+        };
+        if (rc._internalOnly_pushNotificationCredentials) {
+          void persistPushCredentials(rc._internalOnly_pushNotificationCredentials);
+        }
+      });
+
+      s.api = api;
+      await discoverCameras(api);
+      s.lastError = null;
+
+      await prisma.ringConnection
+        .update({
+          where: { id: RING_CONNECTION_ID },
+          data: { lastConnectedAt: new Date(), lastError: null },
+        })
+        .catch(() => {});
+
+      console.log(
+        `[Ring] Connected — discovered ${s.cameraInfos.length} camera(s): ${s.cameraInfos.map((c) => c.name).join(", ") || "none"}`
+      );
+      return api;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      s.lastError = message;
+      console.error("[Ring] Failed to initialize RingApi:", message);
+      await prisma.ringConnection
+        .update({
+          where: { id: RING_CONNECTION_ID },
+          data: { lastError: message.slice(0, 500) },
+        })
+        .catch(() => {});
+      return null;
+    } finally {
+      s.initPromise = null;
+    }
+  })();
+
+  return s.initPromise;
+}
+
+export function ensureRingMotionWatcher(): void {
+  const s = state();
+  if (s.watcherStarted) return;
+  if (!ringConfigured()) return;
+  s.watcherStarted = true;
+  void getRingApi();
+}
+
+// ─── Media & Vision Triage ───────────────────────────────────────
+
+async function isFfmpegAvailable(): Promise<boolean> {
+  const s = state();
+  if (s.ffmpegAvailable !== null) return s.ffmpegAvailable;
+  try {
+    await execFileAsync("ffmpeg", ["-version"], { timeout: 5_000 });
+    s.ffmpegAvailable = true;
+  } catch {
+    s.ffmpegAvailable = false;
+  }
+  return s.ffmpegAvailable;
+}
+
+async function captureClipIfFfmpegAvailable(
+  cam: RingCamera,
+  clipFileName: string
+): Promise<string | null> {
+  if (!(await isFfmpegAvailable())) return null;
+  await mkdir(UPLOADS_DIR, { recursive: true });
+  const clipFullPath = path.join(UPLOADS_DIR, clipFileName);
+
+  try {
+    await Promise.race([
+      cam.recordToFile(clipFullPath, CLIP_DURATION_SECONDS),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error("Clip capture timed out")), CLIP_TIMEOUT_MS);
+      }),
+    ]);
+    return `/uploads/${clipFileName}`;
+  } catch (err) {
+    console.warn(`[Ring] Clip capture skipped/failed for ${cam.name}:`, err);
+    await unlink(clipFullPath).catch(() => {});
+    return null;
+  }
+}
+
+async function unlinkUpload(publicPath: string | null | undefined): Promise<void> {
+  if (!publicPath || !publicPath.startsWith("/uploads/")) return;
+  const target = path.resolve(path.join(process.cwd(), "public", publicPath));
+  if (!target.startsWith(path.resolve(UPLOADS_DIR))) return;
+  await unlink(target).catch(() => {});
+}
+
+async function analyzeMotionFrame(input: {
+  snapshot: Buffer;
+  cameraName: string;
+  indoor: boolean;
+}): Promise<MotionAnalysis> {
+  const prompt = `You are reviewing a security camera snapshot from "${input.cameraName}" (${input.indoor ? "INDOOR" : "OUTDOOR"}) at the Craig family cabin in Ripton, Vermont while the house calendar says NOBODY is staying.
+
+Classify what triggered motion:
+- "person": any human visible (even partially). Always flag people inside or outside.
+- "vehicle": ONLY an actively arriving/moving vehicle, headlights/taillights on, open doors, snow plow, or delivery truck. Do NOT flag stationary empty parked or snow-covered vehicles with nobody around.
+- "wildlife": any wild animal or bird (deer, bear, moose, wild turkey, fox, coyote, raccoon, squirrel, etc.). Set "species" to the animal name.
+- "clear": empty room, wind, blowing snow, shadows, lighting shifts, or parked snow-covered cars with no movement or people.
+
+Return a concise 1-sentence summary of what you see, and confidence between 0 and 1.`;
+
+  const response = await withRetry(() =>
+    getOpenAIClient().responses.parse({
+      model: MODELS.flash,
+      input: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "input_image",
+              image_url: `data:image/jpeg;base64,${input.snapshot.toString("base64")}`,
+              detail: "auto",
+            },
+            { type: "input_text", text: prompt },
+          ],
+        },
+      ],
+      text: { format: zodTextFormat(MotionAnalysisSchema, "camera_motion_analysis") },
+    })
+  );
+
+  if (!response.output_parsed) {
+    throw new Error("OpenAI returned no structured motion classification");
+  }
+  return response.output_parsed;
+}
+
+async function pruneOldCameraEvents(): Promise<void> {
+  const s = state();
+  if (Date.now() - s.lastPrunedAt < PRUNE_INTERVAL_MS) return;
+  s.lastPrunedAt = Date.now();
+
+  const cutoff = new Date(Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  const old = await prisma.cameraEvent
+    .findMany({
+      where: {
+        pinned: false,
+        classification: { not: "wildlife" },
+        createdAt: { lt: cutoff },
+      },
+      select: { id: true, snapshotPath: true, clipPath: true },
+      take: 100,
+    })
+    .catch(() => []);
+
+  for (const ev of old) {
+    await unlinkUpload(ev.snapshotPath);
+    await unlinkUpload(ev.clipPath);
+    await prisma.cameraEvent.delete({ where: { id: ev.id } }).catch(() => {});
+  }
+}
+
+async function handleCameraMotion(cam: RingCamera): Promise<void> {
+  const s = state();
+  const key = String(cam.id);
+  const last = s.motionDebounce.get(key) ?? 0;
+  if (Date.now() - last < MOTION_DEBOUNCE_MS) return;
+  s.motionDebounce.set(key, Date.now());
+
+  // Privacy invariant: when a stay is active on the calendar, exit before capturing anything.
+  const stayActive = await hasActiveStayNow();
+  if (stayActive) return;
+
+  const eventId = generateId();
+  const snapFileName = `ring-snap-${eventId}.jpg`;
+  const clipFileName = `ring-clip-${eventId}.mp4`;
+  const snapPath = `/uploads/${snapFileName}`;
+
+  const snapshot = await cam.getSnapshot();
+  await mkdir(UPLOADS_DIR, { recursive: true });
+  await writeFile(path.join(UPLOADS_DIR, snapFileName), snapshot);
+  s.snapshotCache.set(key, { buffer: snapshot, fetchedAt: Date.now() });
+
+  const info = toCameraInfo(cam);
+
+  const [analysis, clipPath] = await Promise.all([
+    analyzeMotionFrame({
+      snapshot,
+      cameraName: info.name,
+      indoor: info.indoor,
+    }).catch((err) => {
+      console.error(`[Ring] Vision triage failed for ${info.name}:`, err);
+      return {
+        classification: "clear" as const,
+        species: null,
+        summary: "Motion detected, but AI image analysis was unavailable.",
+        confidence: 0,
+      };
+    }),
+    captureClipIfFfmpegAvailable(cam, clipFileName),
+  ]);
+
+  if (analysis.classification === "clear" || analysis.confidence < 0.45) {
+    await unlinkUpload(snapPath);
+    await unlinkUpload(clipPath);
+    return;
+  }
+
+  const isWildlife = analysis.classification === "wildlife";
+  const created = await prisma.cameraEvent.create({
+    data: {
+      cameraId: info.id,
+      cameraName: info.name,
+      trigger: "motion",
+      classification: analysis.classification,
+      species: analysis.species || null,
+      summary: analysis.summary,
+      confidence: analysis.confidence,
+      snapshotPath: snapPath,
+      clipPath,
+      stayActive: false,
+      pinned: isWildlife,
+    },
+  });
+
+  if (analysis.classification === "person" || analysis.classification === "vehicle") {
+    const conn = await prisma.ringConnection.findUnique({
+      where: { id: RING_CONNECTION_ID },
+      select: { snoozedUntil: true, lastPersonAlertAt: true },
+    });
+    const now = new Date();
+    const shouldAlert = shouldSendPersonAlert({
+      classification: analysis.classification,
+      confidence: analysis.confidence,
+      stayActive: false,
+      snoozedUntil: conn?.snoozedUntil,
+      lastPersonAlertAt: conn?.lastPersonAlertAt,
+      now,
+    });
+
+    if (shouldAlert) {
+      await prisma.ringConnection
+        .update({
+          where: { id: RING_CONNECTION_ID },
+          data: { lastPersonAlertAt: now },
+        })
+        .catch(() => {});
+
+      const alert = await sendSandyCameraAlert({
+        event: {
+          id: created.id,
+          cameraName: created.cameraName,
+          classification: created.classification,
+          summary: created.summary,
+          createdAt: created.createdAt,
+          clipPath: created.clipPath,
+        },
+        snapshotBuffer: snapshot,
+      });
+
+      await prisma.cameraEvent.update({
+        where: { id: created.id },
+        data: {
+          alertSent: alert.channels.length > 0,
+          alertChannels: alert.channels.length > 0 ? alert.channels.join(",") : null,
+          questionId: alert.questionId,
+        },
+      });
+    }
+  }
+
+  void pruneOldCameraEvents();
+}
+
+// ─── Public API for routes & Bucky ───────────────────────────────
+
+export async function listCamerasStatus() {
+  const s = state();
+  const configured = ringConfigured();
+  if (configured && !s.api) {
+    await getRingApi();
+  }
+
+  const [stayActive, conn, wildlifeCount, activityCount] = await Promise.all([
+    hasActiveStayNow().catch(() => false),
+    prisma.ringConnection
+      .findUnique({
+        where: { id: RING_CONNECTION_ID },
+        select: { snoozedUntil: true, lastConnectedAt: true, lastError: true },
+      })
+      .catch(() => null),
+    prisma.cameraEvent.count({ where: { classification: "wildlife" } }).catch(() => 0),
+    prisma.cameraEvent
+      .count({ where: { classification: { in: ["person", "vehicle"] } } })
+      .catch(() => 0),
+  ]);
+
+  return {
+    configured,
+    connected: Boolean(s.api),
+    lastError: s.lastError || conn?.lastError || null,
+    lastConnectedAt: conn?.lastConnectedAt?.toISOString() ?? null,
+    stayActive,
+    snoozedUntil:
+      conn?.snoozedUntil && conn.snoozedUntil.getTime() > Date.now()
+        ? conn.snoozedUntil.toISOString()
+        : null,
+    cameras: s.cameraInfos,
+    counts: {
+      wildlife: wildlifeCount,
+      activity: activityCount,
+    },
+  };
+}
+
+export async function getLiveCameraSnapshot(
+  cameraId: string,
+  options: { forceRefresh?: boolean } = {}
+): Promise<Buffer> {
+  const s = state();
+  const api = await getRingApi();
+  if (!api) {
+    throw new Error(s.lastError || "Ring cameras are not connected");
+  }
+
+  let cam = s.camerasById.get(cameraId);
+  if (!cam) {
+    await discoverCameras(api);
+    cam = s.camerasById.get(cameraId);
+  }
+  if (!cam) {
+    throw new Error(`Camera ${cameraId} not found`);
+  }
+
+  const cached = s.snapshotCache.get(cameraId);
+  if (
+    !options.forceRefresh &&
+    cached &&
+    Date.now() - cached.fetchedAt < SNAPSHOT_CACHE_MS
+  ) {
+    return cached.buffer;
+  }
+
+  const existingPromise = s.inFlightSnapshots.get(cameraId);
+  if (existingPromise) return existingPromise;
+
+  const promise = cam
+    .getSnapshot()
+    .then((buffer) => {
+      s.snapshotCache.set(cameraId, { buffer, fetchedAt: Date.now() });
+      return buffer;
+    })
+    .finally(() => {
+      s.inFlightSnapshots.delete(cameraId);
+    });
+
+  s.inFlightSnapshots.set(cameraId, promise);
+  return promise;
+}
+
+export async function saveManualSnapshot(cameraId: string) {
+  const s = state();
+  const snapshot = await getLiveCameraSnapshot(cameraId, { forceRefresh: true });
+  const info = s.cameraInfos.find((c) => c.id === cameraId);
+  const cameraName = info?.name || `Camera ${cameraId}`;
+  const eventId = generateId();
+  const fileName = `ring-snap-${eventId}.jpg`;
+  const snapshotPath = `/uploads/${fileName}`;
+
+  await mkdir(UPLOADS_DIR, { recursive: true });
+  await writeFile(path.join(UPLOADS_DIR, fileName), snapshot);
+
+  return prisma.cameraEvent.create({
+    data: {
+      cameraId,
+      cameraName,
+      trigger: "manual",
+      classification: "snapshot",
+      summary: `Manual snapshot saved from ${cameraName}.`,
+      confidence: 1,
+      snapshotPath,
+      stayActive: await hasActiveStayNow().catch(() => false),
+      pinned: true,
+    },
+  });
+}
+
+export async function inspectCamerasForBucky(input: {
+  camera?: string;
+  focus?: string;
+}): Promise<Record<string, unknown>> {
+  const s = state();
+  const api = await getRingApi();
+  if (!api) {
+    return {
+      success: false,
+      error: s.lastError || "Ring cameras are not connected right now.",
+    };
+  }
+
+  const query = input.camera?.trim().toLowerCase() || "";
+  const targets = query
+    ? s.cameraInfos.filter(
+        (c) =>
+          c.name.toLowerCase().includes(query) ||
+          c.id === query ||
+          (query.includes("indoor") && c.indoor) ||
+          (query.includes("outdoor") && !c.indoor) ||
+          (query.includes("driveway") && !c.indoor) ||
+          (query.includes("kitchen") && c.indoor) ||
+          (query.includes("living") && c.indoor)
+      )
+    : s.cameraInfos;
+
+  if (targets.length === 0) {
+    return {
+      success: false,
+      error: `No camera matched "${input.camera}". Available cameras: ${s.cameraInfos.map((c) => c.name).join(", ") || "none"}.`,
+    };
+  }
+
+  const stayActive = await hasActiveStayNow().catch(() => false);
+  const ts = Date.now();
+  const content: Array<
+    | { type: "input_text"; text: string }
+    | { type: "input_image"; image_url: string; detail: "auto" }
+  > = [];
+  const results: Array<{
+    id: string;
+    name: string;
+    indoor: boolean;
+    imageMarkdown: string;
+    error?: string;
+  }> = [];
+
+  for (const info of targets) {
+    try {
+      const buffer = await getLiveCameraSnapshot(info.id, { forceRefresh: true });
+      content.push({
+        type: "input_text",
+        text: `Camera: ${info.name} (${info.indoor ? "indoor" : "outdoor"})`,
+      });
+      content.push({
+        type: "input_image",
+        image_url: `data:image/jpeg;base64,${buffer.toString("base64")}`,
+        detail: "auto",
+      });
+      results.push({
+        id: info.id,
+        name: info.name,
+        indoor: info.indoor,
+        imageMarkdown: `![${info.name}](/api/cameras/${info.id}/snapshot?t=${ts})`,
+      });
+    } catch (err) {
+      results.push({
+        id: info.id,
+        name: info.name,
+        indoor: info.indoor,
+        imageMarkdown: "",
+        error: err instanceof Error ? err.message : "Snapshot unavailable",
+      });
+    }
+  }
+
+  let visualSummary = "No snapshots could be retrieved right now.";
+  if (content.length > 0) {
+    content.push({
+      type: "input_text",
+      text: input.focus?.trim()
+        ? `Describe what you see across these Breadloaf Hill cameras, focusing on: ${input.focus.trim()}. Be concrete and concise.`
+        : "Briefly describe what you see across these Breadloaf Hill cameras (snow depth, vehicles, people, lights, wildlife, weather visibility).",
+    });
+
+    const aiResponse = await withRetry(() =>
+      getOpenAIClient().responses.create({
+        model: MODELS.flash,
+        input: [{ role: "user", content }],
+      })
+    );
+    visualSummary = aiResponse.output_text || "Snapshots captured.";
+  }
+
+  return {
+    success: true,
+    stayActive,
+    visualSummary,
+    cameras: results,
+    instruction:
+      "Include the exact imageMarkdown line(s) for each camera in your reply so the user sees the snapshot(s) inline.",
+  };
+}

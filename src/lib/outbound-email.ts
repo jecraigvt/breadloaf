@@ -35,7 +35,12 @@ function escapeHtml(value: string): string {
 async function recipientsFor(targetPerson?: string): Promise<string[]> {
   if (targetPerson) {
     const member = await prisma.familyMember.findFirst({
-      where: { name: { equals: targetPerson, mode: "insensitive" } },
+      where: {
+        OR: [
+          { name: { equals: targetPerson, mode: "insensitive" } },
+          { displayName: { equals: targetPerson, mode: "insensitive" } },
+        ],
+      },
       select: { email: true },
     });
     if (member?.email?.trim()) return [member.email.trim().toLowerCase()];

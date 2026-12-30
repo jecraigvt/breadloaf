@@ -7,6 +7,9 @@ import remarkGfm from "remark-gfm";
 import { ArrowUpRight } from "lucide-react";
 import { resolveBuckyChatLink } from "@/lib/bucky-chat-link";
 
+const ALLOWED_CAMERA_IMAGE_PATH =
+  /^\/api\/cameras\/(?:[A-Za-z0-9_-]+\/snapshot(?:\?(?:t=\d+|refresh=1)(?:&t=\d+)?)?|events\/[A-Za-z0-9_-]+\/media\?kind=snapshot)$/;
+
 export function ChatMessageContent({ content }: { content: string }) {
   return (
     <div className="fg-bucky-markdown">
@@ -41,7 +44,20 @@ export function ChatMessageContent({ content }: { content: string }) {
             );
           },
           // Generated replies must not automatically fetch remote images.
-          img: ({ alt }) => <span>{alt || "Image"}</span>,
+          // Only strictly validated internal camera snapshot routes render inline.
+          img: ({ src, alt }) => {
+            if (typeof src === "string" && ALLOWED_CAMERA_IMAGE_PATH.test(src)) {
+              return (
+                <img
+                  src={src}
+                  alt={alt || "Breadloaf Hill camera snapshot"}
+                  className="my-2 w-full rounded-lg border border-stone-200"
+                  loading="lazy"
+                />
+              );
+            }
+            return <span>{alt || "Image"}</span>;
+          },
           table: ({ children }) => (
             <div className="fg-bucky-table-scroll" role="region" aria-label="Table in Bucky’s reply" tabIndex={0}>
               <table>{children}</table>

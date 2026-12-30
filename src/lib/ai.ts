@@ -52,6 +52,7 @@ import { filterScopedDerivedRows } from "@/lib/derived-source-access";
 import { maintenanceInputSchema, MAINTENANCE_CATEGORIES, propertyTodayDateKey } from "@/lib/maintenance-contract";
 import { expenseInputSchema } from "@/lib/expense-ledger";
 import { validateStayInput, StayInputError } from "@/lib/stay-input";
+import { inspectCamerasForBucky } from "@/lib/ring-cameras";
 
 export { MODELS } from "@/lib/ai-models";
 
@@ -1062,6 +1063,25 @@ const assistantToolDeclarations: Array<{
         },
       },
       {
+        name: "check_cameras",
+        description:
+          "Capture fresh live snapshots from the Breadloaf Hill Ring cameras and inspect them visually (snow depth, plow status, driveway conditions, wildlife, lights, occupancy). Read-only.",
+        parameters: {
+          type: "object",
+          properties: {
+            camera: {
+              type: "string",
+              description: "Optional camera filter such as 'Anex Flood', 'Great Room', 'outdoor', 'indoor', 'driveway', or omit to inspect all cameras.",
+            },
+            focus: {
+              type: "string",
+              description: "What to look for in the snapshot(s), e.g., 'snow depth and whether the driveway is plowed'.",
+            },
+          },
+          required: [],
+        },
+      },
+      {
         name: "update_position",
         description:
           "Record a current family or corporate position and preserve the prior holder in history. Use when a direct instruction or authoritative approved record clearly appoints someone. If the source is a draft, discussion, nomination, or unclear, use ask_family instead.",
@@ -1146,6 +1166,11 @@ export async function executeToolFunction(
       return queueAssistantBackgroundWork(args, toolContext?.actor ?? null);
     case "get_background_work_status":
       return getAssistantBackgroundWorkStatus(args);
+    case "check_cameras":
+      return inspectCamerasForBucky({
+        camera: typeof args.camera === "string" ? args.camera : undefined,
+        focus: typeof args.focus === "string" ? args.focus : undefined,
+      });
     case "add_grocery_item": {
       const item = await prisma.groceryItem.create({
         data: {
@@ -1901,7 +1926,8 @@ Guidelines:
 - Be proactive — if someone asks about a visit, also mention relevant maintenance, expenses, or notes
 - The chat renders Markdown. Use short paragraphs, lists when useful, and descriptive clickable links in the form [document title](URL). Do not wrap links in backticks or HTML.
 - When referencing an archive document, maintenance record, or task with a URL supplied in context or tool results, link its title directly to that exact URL. After filing an attachment, include its archive link in the confirmation.
-- Never invent record IDs, destination paths, or external URLs. For external webpages, use a URL actually supplied by the user, context, or tool result; otherwise say you do not have the exact link. General navigation pages available here include [Archive](/documents), [Maintenance](/maintenance), [Calendar](/calendar), [Rooms](/stays), [Shopping list](/grocery), [Expenses](/expenses), [Board](/bulletin), and [Bucky's tasks](/bucky/jobs).
+- Never invent record IDs, destination paths, or external URLs. For external webpages, use a URL actually supplied by the user, context, or tool result; otherwise say you do not have the exact link. General navigation pages available here include [Archive](/documents), [Maintenance](/maintenance), [Calendar](/calendar), [Rooms](/stays), [Property Cameras](/cameras), [Shopping list](/grocery), [Expenses](/expenses), [Board](/bulletin), and [Bucky's tasks](/bucky/jobs).
+- When check_cameras returns imageMarkdown lines, include those exact Markdown image lines in your reply so the user sees the live snapshot(s) inline alongside your answer.
 - When no archive document is loaded for a request, say clearly that archive retrieval found no match. If suggesting where to browse next, name only exact existing categories from ARCHIVE CATEGORIES in the knowledge directory, with their counts when useful. Never invent, rename, or imply the existence of a category that is not in that list.
 - If you don't have info, say so clearly and suggest how to get it (scan a document, add an expense, post to the board)
 - When multiple family members might need info, give the complete picture — you serve all 4 branches

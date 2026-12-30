@@ -32,3 +32,16 @@ test("chat replies cannot inject HTML, execute URL schemes, or load tracking ima
   assert.match(html, /Unsafe/);
   assert.match(html, /Roof photo/);
 });
+
+test("chat replies allow only validated internal camera snapshot images", () => {
+  const html = render([
+    "![Anex Flood](/api/cameras/779101659/snapshot?t=1798657399)",
+    "![Saved event](/api/cameras/events/abc_123/media?kind=snapshot)",
+    "![External](https://example.org/tracking.gif)",
+    "![Traversal](/api/cameras/../documents/123)",
+  ].join("\n\n"));
+  assert.match(html, /<img[^>]+src="\/api\/cameras\/779101659\/snapshot\?t=1798657399"/);
+  assert.match(html, /<img[^>]+src="\/api\/cameras\/events\/abc_123\/media\?kind=snapshot"/);
+  assert.equal((html.match(/<img\b/g) || []).length, 2);
+  assert.doesNotMatch(html, /tracking\.gif|\.\.\/documents/);
+});
