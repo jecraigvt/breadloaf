@@ -24,6 +24,7 @@ export async function GET(
       },
     });
   } catch (error) {
+    console.error(`[Ring Snapshot Route] camera=${cameraId}:`, error);
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Snapshot unavailable" },
       { status: 503 }

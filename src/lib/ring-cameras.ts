@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { zodTextFormat } from "openai/helpers/zod";
@@ -21,6 +22,10 @@ const RING_CONNECTION_ID = "default";
 const RING_SYSTEM_ID = "breadloaf-hill-hub";
 const RING_DISPLAY_NAME = "Breadloaf Hill Hub";
 const SNAPSHOT_CACHE_MS = 45_000;
+const SNAPSHOT_RETRY_DELAYS_MS = [2_000, 2_500, 3_000];
+const HISTORY_POLL_INTERVAL_MS = 8_000;
+const HISTORY_MAX_AGE_MS = 180_000;
+const HISTORY_SEEN_LIMIT = 500;
 const MOTION_DEBOUNCE_MS = 60_000;
 const DEFAULT_ALERT_COOLDOWN_MINUTES = 90;
 const CLIP_DURATION_SECONDS = 12;
@@ -103,10 +108,15 @@ interface RingGlobalState {
   camerasById: Map<string, RingCamera>;
   cameraInfos: CameraInfo[];
   snapshotCache: Map<string, SnapshotCacheEntry>;
+  lastGoodSnapshots: Map<string, Buffer>;
   inFlightSnapshots: Map<string, Promise<Buffer>>;
   motionDebounce: Map<string, number>;
   subscribedCameraIds: Set<number>;
   pushRegisteredIds: Set<number>;
+  seenEventIds: Set<string>;
+  historyPollerTimer: ReturnType<typeof setInterval> | null;
+  historySeeded: boolean;
+  historyPollInFlight: boolean;
   testArmedUntil: number | null;
   watcherStarted: boolean;
   lastPrunedAt: number;
@@ -126,10 +136,15 @@ function state(): RingGlobalState {
       camerasById: new Map(),
       cameraInfos: [],
       snapshotCache: new Map(),
+      lastGoodSnapshots: new Map(),
       inFlightSnapshots: new Map(),
       motionDebounce: new Map(),
       subscribedCameraIds: new Set(),
       pushRegisteredIds: new Set(),
+      seenEventIds: new Set(),
+      historyPollerTimer: null,
+      historySeeded: false,
+      historyPollInFlight: false,
       testArmedUntil: null,
       watcherStarted: false,
       lastPrunedAt: 0,
@@ -141,6 +156,15 @@ function state(): RingGlobalState {
 }
 
 // ─── Pure helpers (unit-tested) ──────────────────────────────────
+
+export function isValidJpegBuffer(buf: unknown): buf is Buffer {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length > 200 &&
+    buf[0] === 0xff &&
+    buf[1] === 0xd8
+  );
+}
 
 export function isIndoorCamera(input: { name: string; kind?: string }): boolean {
   if (INDOOR_NAME_PATTERN.test(input.name)) return true;
@@ -477,7 +501,11 @@ async function getRingApi(): Promise<RingApi | null> {
       });
 
       s.api = api;
+      await api.restClient.getSession().catch((err) => {
+        console.warn("[Ring] getSession warning:", err);
+      });
       await discoverCameras(api);
+      startV3HistoryPoller(api);
       s.lastError = null;
 
       await prisma.ringConnection
@@ -516,6 +544,237 @@ export function ensureRingMotionWatcher(): void {
   if (!ringConfigured()) return;
   s.watcherStarted = true;
   void getRingApi();
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function parseEventTimeMs(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw < 10_000_000_000 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum)) {
+      return asNum < 10_000_000_000 ? asNum * 1000 : asNum;
+    }
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+interface V3HistoryEvent {
+  event_id?: string | number;
+  source_id?: string | number;
+  start_time?: string | number;
+  cv?: {
+    detection_type?: string;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+function recordSeenEventId(eventId: string): void {
+  const s = state();
+  s.seenEventIds.add(eventId);
+  while (s.seenEventIds.size > HISTORY_SEEN_LIMIT) {
+    const oldest = s.seenEventIds.values().next().value;
+    if (oldest === undefined) break;
+    s.seenEventIds.delete(oldest);
+  }
+}
+
+async function pollV3MotionHistory(api: RingApi): Promise<void> {
+  const s = state();
+  if (s.historyPollInFlight) return;
+  if (s.camerasById.size === 0) return;
+
+  const armed = Boolean(s.testArmedUntil && s.testArmedUntil > Date.now());
+  if (!armed && s.historySeeded) {
+    const stayActive = await hasActiveStayNow().catch(() => false);
+    if (stayActive) return;
+  }
+
+  s.historyPollInFlight = true;
+  try {
+    const ids = Array.from(s.camerasById.keys());
+    const url = `https://api.ring.com/evm/v3/history/devices?source_ids=${encodeURIComponent(ids.join(","))}&limit=10&event_types=motion`;
+    const resp = await api.restClient.request<{ events?: V3HistoryEvent[] }>({
+      url,
+      timeout: 10_000,
+    });
+    const events = Array.isArray(resp?.events) ? resp.events : [];
+
+    if (!s.historySeeded) {
+      for (const ev of events) {
+        if (ev?.event_id !== undefined && ev?.event_id !== null) {
+          recordSeenEventId(String(ev.event_id));
+        }
+      }
+      s.historySeeded = true;
+      console.log(
+        `[Ring] Seeded v3 motion history poller (${events.length} prior event(s))`
+      );
+      return;
+    }
+
+    const ordered = [...events].reverse();
+    const now = Date.now();
+    for (const ev of ordered) {
+      if (ev?.event_id === undefined || ev?.event_id === null) continue;
+      const eventId = String(ev.event_id);
+      if (s.seenEventIds.has(eventId)) continue;
+      recordSeenEventId(eventId);
+
+      const startMs = parseEventTimeMs(ev.start_time);
+      if (startMs !== null && now - startMs > HISTORY_MAX_AGE_MS) {
+        continue;
+      }
+
+      const cam = s.camerasById.get(String(ev.source_id ?? ""));
+      if (!cam) continue;
+
+      const cvType = ev.cv?.detection_type ?? "none";
+      console.log(
+        `[Ring] Detected v3 motion event ${eventId} on ${cam.name} (start=${ev.start_time}, cv=${cvType})`
+      );
+      await handleCameraMotion(cam).catch((err) => {
+        console.error(`[Ring] v3 motion handler failed for ${cam.name}:`, err);
+      });
+    }
+  } catch (err) {
+    console.warn(
+      "[Ring] v3 motion history poll warning:",
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    s.historyPollInFlight = false;
+  }
+}
+
+function startV3HistoryPoller(api: RingApi): void {
+  const s = state();
+  if (s.historyPollerTimer) return;
+  void pollV3MotionHistory(api);
+  const timer = setInterval(() => {
+    void pollV3MotionHistory(api);
+  }, HISTORY_POLL_INTERVAL_MS);
+  timer.unref?.();
+  s.historyPollerTimer = timer;
+}
+
+async function captureSingleFrameFallback(cam: RingCamera): Promise<Buffer | null> {
+  if (!(await isFfmpegAvailable())) return null;
+  const tmpPath = path.join(os.tmpdir(), `ring-frame-${cam.id}-${Date.now()}.jpg`);
+  let liveCall: Awaited<ReturnType<RingCamera["streamVideo"]>> | null = null;
+  let sub: { unsubscribe: () => void } | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  try {
+    liveCall = await cam.streamVideo({
+      output: ["-frames:v", "1", "-q:v", "3", "-f", "image2", "-y", tmpPath],
+    });
+    const session = liveCall;
+    await new Promise<void>((resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error("WebRTC single-frame capture timed out"));
+      }, 15_000);
+      sub = session.onCallEnded.subscribe({
+        next: () => resolve(),
+        error: (err) => reject(err),
+        complete: () => resolve(),
+      });
+    });
+
+    const buf = await readFile(tmpPath);
+    const bufLen = buf.length;
+    if (isValidJpegBuffer(buf)) {
+      console.log(
+        `[Ring Snapshot] ${cam.name}: OK (${bufLen}B, webrtc fallback)`
+      );
+      return buf;
+    }
+    console.warn(
+      `[Ring Snapshot] ${cam.name}: WebRTC fallback produced invalid buffer (${bufLen}B)`
+    );
+    return null;
+  } catch (err) {
+    console.warn(
+      `[Ring Snapshot] ${cam.name}: WebRTC fallback failed:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (sub) {
+      try {
+        (sub as { unsubscribe: () => void }).unsubscribe();
+      } catch {}
+    }
+    if (liveCall) {
+      try {
+        liveCall.stop();
+      } catch {}
+    }
+    await unlink(tmpPath).catch(() => {});
+  }
+}
+
+async function fetchFreshCameraJpeg(
+  cam: RingCamera,
+  api: RingApi
+): Promise<Buffer> {
+  const attempts: Array<{ force: boolean; delayBeforeMs: number }> = [
+    { force: true, delayBeforeMs: 0 },
+    { force: false, delayBeforeMs: SNAPSHOT_RETRY_DELAYS_MS[0] },
+    { force: false, delayBeforeMs: SNAPSHOT_RETRY_DELAYS_MS[1] },
+    { force: true, delayBeforeMs: SNAPSHOT_RETRY_DELAYS_MS[2] },
+  ];
+
+  let lastReason = "empty response";
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    if (attempt.delayBeforeMs > 0) {
+      await sleep(attempt.delayBeforeMs);
+    }
+    const qs = attempt.force ? "?extras=force" : "";
+    try {
+      const resp: unknown = await api.restClient.request<Buffer>({
+        url: `https://app-snaps.ring.com/snapshots/next/${cam.id}${qs}`,
+        responseType: "buffer",
+        headers: { accept: "image/jpeg" },
+        allowNoResponse: true,
+        timeout: 12_000,
+      });
+      if (isValidJpegBuffer(resp)) {
+        console.log(
+          `[Ring Snapshot] ${cam.name}: OK (${resp.length}B, attempt ${i + 1})`
+        );
+        return resp;
+      }
+      const len = Buffer.isBuffer(resp) ? resp.length : -1;
+      lastReason = `invalid/empty snapshot (${len}B)`;
+      console.warn(
+        `[Ring Snapshot] ${cam.name}: attempt ${i + 1} returned ${lastReason}`
+      );
+    } catch (err) {
+      lastReason = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[Ring Snapshot] ${cam.name}: attempt ${i + 1} failed: ${lastReason}`
+      );
+    }
+  }
+
+  const fallback = await captureSingleFrameFallback(cam);
+  if (fallback) return fallback;
+
+  const message = `Snapshot unavailable for ${cam.name}: ${lastReason}`;
+  console.error(`[Ring Snapshot] ${message}`);
+  throw new Error(message);
 }
 
 // ─── Media & Vision Triage ───────────────────────────────────────
@@ -653,6 +912,7 @@ async function handleCameraMotion(
   if (armedTest && !options.forceTest) {
     // One-shot walk-by test: disarm immediately so only this single trigger bypasses stay privacy.
     s.testArmedUntil = null;
+    s.motionDebounce.set(key, Date.now());
     console.log(`[Ring] Armed walk-by test triggered on ${info.name} — disarmed`);
   }
 
@@ -693,10 +953,15 @@ async function handleCameraMotion(
   const clipFileName = `ring-clip-${eventId}.mp4`;
   const snapPath = `/uploads/${snapFileName}`;
 
-  const snapshot = await cam.getSnapshot();
+  const api = s.api ?? (await getRingApi());
+  if (!api) {
+    throw new Error(s.lastError || "Ring cameras are not connected");
+  }
+  const snapshot = await fetchFreshCameraJpeg(cam, api);
   await mkdir(UPLOADS_DIR, { recursive: true });
   await writeFile(path.join(UPLOADS_DIR, snapFileName), snapshot);
   s.snapshotCache.set(key, { buffer: snapshot, fetchedAt: Date.now() });
+  s.lastGoodSnapshots.set(key, snapshot);
 
   const [analysis, clipPath] = await Promise.all([
     analyzeMotionFrame({
@@ -909,11 +1174,23 @@ export async function getLiveCameraSnapshot(
   const existingPromise = s.inFlightSnapshots.get(cameraId);
   if (existingPromise) return existingPromise;
 
-  const promise = cam
-    .getSnapshot()
+  const promise = fetchFreshCameraJpeg(cam, api)
     .then((buffer) => {
       s.snapshotCache.set(cameraId, { buffer, fetchedAt: Date.now() });
+      s.lastGoodSnapshots.set(cameraId, buffer);
       return buffer;
+    })
+    .catch((err) => {
+      const lastGood = !options.forceRefresh
+        ? s.lastGoodSnapshots.get(cameraId)
+        : undefined;
+      if (lastGood && isValidJpegBuffer(lastGood)) {
+        console.warn(
+          `[Ring Snapshot] ${cam.name}: serving last good snapshot (${lastGood.length}B)`
+        );
+        return lastGood;
+      }
+      throw err;
     })
     .finally(() => {
       s.inFlightSnapshots.delete(cameraId);

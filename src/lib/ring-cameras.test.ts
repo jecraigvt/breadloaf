@@ -1,12 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isIndoorCamera, shouldSendPersonAlert } from "./ring-cameras";
+import {
+  isIndoorCamera,
+  isValidJpegBuffer,
+  shouldSendPersonAlert,
+} from "./ring-cameras";
 import {
   buildFreeSmsBody,
   normalizeUsPhoneE164,
   sendFreeSmsAlert,
 } from "./ring-alerts";
 import { buildLedgerInput } from "./bucky-ledger";
+
+test("isValidJpegBuffer rejects empty, short, and non-JPEG buffers", () => {
+  assert.equal(isValidJpegBuffer(Buffer.alloc(0)), false);
+  assert.equal(isValidJpegBuffer(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), false);
+  assert.equal(isValidJpegBuffer(Buffer.alloc(500, 0x00)), false);
+  assert.equal(isValidJpegBuffer(null), false);
+  assert.equal(isValidJpegBuffer("not a buffer"), false);
+
+  const fakeJpeg = Buffer.alloc(512, 0x11);
+  fakeJpeg[0] = 0xff;
+  fakeJpeg[1] = 0xd8;
+  fakeJpeg[2] = 0xff;
+  assert.equal(isValidJpegBuffer(fakeJpeg), true);
+});
 
 test("isIndoorCamera classifies Breadloaf Hill cameras accurately", () => {
   assert.equal(isIndoorCamera({ name: "Anex Flood", kind: "osprey_floodlight" }), false);
