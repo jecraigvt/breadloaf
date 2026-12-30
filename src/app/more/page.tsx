@@ -12,6 +12,7 @@ interface Destination {
 
 const DESTINATIONS: Destination[] = [
   { name: "Emergency", sub: "Call 911 and find the property address", href: "/emergency" },
+  { name: "Property Cameras", sub: "Live views, wildlife archive, and vacant-house watch", href: "/cameras" },
   { name: "Shopping List", sub: "What to bring for the next visit", href: "/grocery" },
   { name: "Checklists", sub: "Opening, closing, and previous seasons", href: "/checklists" },
   { name: "Maintenance", sub: "Property work and history", href: "/maintenance" },
@@ -19,7 +20,6 @@ const DESTINATIONS: Destination[] = [
   { name: "Dinners", sub: "Who's cooking tonight", href: "/dinners" },
   { name: "Local Guide", sub: "Swims, hikes, and restaurants", href: "/guide" },
   { name: "Weather", sub: "Forecast on the hill", href: "/weather" },
-  { name: "Property Cameras", sub: "Live views, wildlife archive, and vacant-house watch", href: "/cameras" },
   { name: "Expense Ledger", sub: "Recorded spending and who paid", href: "/expenses" },
   { name: "Family Album", sub: "Family photographs on iCloud", href: ICLOUD_ALBUM, external: true },
   { name: "History of the Hill", sub: "The family’s vision and the records of its beginnings", href: "/history" },

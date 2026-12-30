@@ -15,6 +15,7 @@ import {
   Trees,
   AlertTriangle,
   BookmarkPlus,
+  Send,
 } from "lucide-react";
 
 interface CameraInfo {
@@ -176,6 +177,44 @@ export default function CamerasPage() {
     }
   };
 
+  const handleSendTestAlert = async () => {
+    if (busyId) return;
+    setBusyId("test-alert");
+    setNotice(null);
+    try {
+      const res = await fetch("/api/cameras", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "test_alert" }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        emailSent?: boolean;
+        emailRecipientCount?: number;
+        smsSent?: boolean;
+        smsConfigured?: boolean;
+        smsError?: string;
+      };
+      if (!res.ok) throw new Error(data.error || "Test alert failed");
+      const parts: string[] = [];
+      if (data.emailSent) {
+        parts.push(`Test email with snapshot sent to ${data.emailRecipientCount ?? 1} recipient(s)`);
+      } else {
+        parts.push("Test email could not be sent (check mail configuration or Sandy's email)");
+      }
+      if (data.smsConfigured) {
+        parts.push(data.smsSent ? "Test SMS sent" : `Test SMS failed (${data.smsError || "error"})`);
+      } else {
+        parts.push("SMS skipped (no TEXTBELT_API_KEY configured — Textbelt disabled free US texts)");
+      }
+      setNotice(`${parts.join(". ")}.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not send test alert.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleTogglePin = async (event: CameraEvent) => {
     if (busyId) return;
     setBusyId(`pin-${event.id}`);
@@ -296,6 +335,27 @@ export default function CamerasPage() {
               <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
                 Connection note: {status.lastError}
               </p>
+            )}
+
+            {status.configured && status.cameras.length > 0 && (
+              <div className="pt-2 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] text-stone-500">
+                  Test Sandy&apos;s camera alert (email with snapshot; SMS when <code>TEXTBELT_API_KEY</code> is set).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleSendTestAlert()}
+                  disabled={busyId === "test-alert"}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 flex-shrink-0"
+                >
+                  {busyId === "test-alert" ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Send size={12} />
+                  )}
+                  Send Test Alert
+                </button>
+              </div>
             )}
           </section>
         ) : null}

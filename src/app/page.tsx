@@ -1,9 +1,10 @@
 import { prisma } from "@/lib/prisma";
 import Link from "next/link";
 import Image from "next/image";
-import { ArrowRight, BookOpen, Clock3, Upload, Users } from "lucide-react";
+import { ArrowRight, BookOpen, Camera, Clock3, Upload, Users } from "lucide-react";
 import { Masthead } from "@/components/layout/masthead";
 import { HubLeadTile } from "@/components/home/hub-lead-tile";
+import { HomeCamerasSection } from "@/components/cameras/home-cameras-section";
 import { formatDate } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
@@ -63,7 +64,7 @@ export default async function HomePage() {
               <Link className="tile fg-photo-tile" href="/calendar"><div className="img"><Image src="/photos/hero-mountains.jpg" alt="The Green Mountains beyond the house" fill sizes="(max-width: 649px) 50vw, 500px" /><span className="fig">FIG. 01</span></div><div className="meta"><p className="lbl">II / Plan a visit</p><h3 className="nm">Calendar</h3><p className="fg-tile-description">See who’s coming</p><ArrowRight size={20} aria-hidden="true" /></div></Link>
               <Link className="tile fg-photo-tile" href="/stays"><div className="img"><Image src="/photos/house-interior.jpg" alt="The warm wood interior of the house" fill sizes="(max-width: 649px) 50vw, 500px" /><span className="fig">FIG. 02</span></div><div className="meta"><p className="lbl">III / Settle in</p><h3 className="nm">Rooms</h3><p className="fg-tile-description">Find your place to stay</p><ArrowRight size={20} aria-hidden="true" /></div></Link>
             </div>
-            <div className="fg-quick-links"><Link href="/upload"><Upload size={18} aria-hidden="true" />Add to Archive</Link><Link href="/bucky/jobs"><Clock3 size={18} aria-hidden="true" />Bucky’s tasks</Link></div>
+            <div className="fg-quick-links"><Link href="/cameras"><Camera size={18} aria-hidden="true" />Property cameras</Link><Link href="/upload"><Upload size={18} aria-hidden="true" />Add to Archive</Link><Link href="/bucky/jobs"><Clock3 size={18} aria-hidden="true" />Bucky’s tasks</Link></div>
           </section>
           <aside className="fg-home-sidebar">
             <section className="fg-next-visit">
@@ -75,11 +76,12 @@ export default async function HomePage() {
               <div className="section-head fg-section-head"><h2 className="lt">The good things</h2><span className="rt">Keep close</span></div>
               <div className="tiles fg-small-tiles">
                 <Link href="/family" className="tile-text"><p className="lbl">IV <Users size={19} aria-hidden="true" /></p><h3 className="big">Family</h3><p className="fg-tile-description">The people who make this home</p><ArrowRight size={19} aria-hidden="true" /></Link>
-                <Link href="/more" className="tile-text"><p className="lbl">V <BookOpen size={19} aria-hidden="true" /></p><h3 className="big">All Tools</h3><p className="fg-tile-description">Archive, supplies & everything else</p><ArrowRight size={19} aria-hidden="true" /></Link>
+                <Link href="/more" className="tile-text"><p className="lbl">V <BookOpen size={19} aria-hidden="true" /></p><h3 className="big">All Tools</h3><p className="fg-tile-description">Cameras, archive, supplies & more</p><ArrowRight size={19} aria-hidden="true" /></Link>
               </div>
             </section>
           </aside>
         </div>
+        <HomeCamerasSection />
         <section className="fg-board-section" aria-labelledby="home-board-title">
           <div className="section-head fg-section-head"><h2 id="home-board-title" className="lt">From the <em>Board</em></h2><Link href="/bulletin" className="rt">All notes <ArrowRight size={15} aria-hidden="true" /></Link></div>
           <div className="fg-board-notes">{bulletinMessages.length === 0 ? <p className="fg-empty-board">No recent notices. <Link href="/bulletin">Read earlier notes or leave one for the family →</Link></p> : bulletinMessages.map((message) => <article key={message.id} className={`note ${message.pinned ? "pinned" : ""}`}><div className="avatar" aria-hidden="true">{message.author.charAt(0).toUpperCase()}</div><div><p className="body">{message.content}</p><p className="note-meta">{message.author} · {formatDate(message.createdAt)}{message.pinned ? " · Pinned" : ""}</p></div></article>)}</div>

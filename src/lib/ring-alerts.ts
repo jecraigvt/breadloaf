@@ -187,7 +187,7 @@ export async function sendSandyCameraAlert(input: {
   const { phone, emailList } = await resolveSandyContact();
   const paidKeyConfigured = Boolean(process.env.TEXTBELT_API_KEY?.trim());
 
-  if (phone) {
+  if (phone && paidKeyConfigured) {
     const smsText = buildFreeSmsBody({
       cameraName: input.event.cameraName,
       classification: input.event.classification,
@@ -254,4 +254,87 @@ export async function sendSandyCameraAlert(input: {
   }
 
   return { channels, questionId: question.id };
+}
+
+export async function sendTestCameraAlertToSandy(input: {
+  cameraName: string;
+  snapshotBuffer: Buffer;
+}): Promise<{
+  emailSent: boolean;
+  emailRecipientCount: number;
+  smsSent: boolean;
+  smsConfigured: boolean;
+  smsError?: string;
+}> {
+  const timeEt = formatEasternTimestamp(new Date());
+  const origin = siteOrigin();
+  const camerasUrl = `${origin}/cameras`;
+  const { phone, emailList } = await resolveSandyContact();
+  const paidKeyConfigured = Boolean(process.env.TEXTBELT_API_KEY?.trim());
+
+  let smsSent = false;
+  let smsError: string | undefined;
+
+  if (phone && paidKeyConfigured) {
+    const smsResult = await sendFreeSmsAlert({
+      phone,
+      message: `Breadloaf Hill [Test]: Camera alerts are live (${input.cameraName}, ${timeEt}). View cameras: ${camerasUrl}`,
+    });
+    smsSent = smsResult.sent;
+    smsError = smsResult.error;
+  }
+
+  let emailSent = false;
+  let emailRecipientCount = 0;
+
+  if (mailDeliveryConfigured() && emailList.length > 0) {
+    try {
+      const safeName = escapeHtml(input.cameraName);
+      const safeTime = escapeHtml(timeEt);
+      await sendPropertyEmail({
+        displayName: "Breadloaf Hill",
+        to: emailList,
+        subject: `[Test] Breadloaf Hill Camera Alert (${timeEt})`,
+        text: [
+          "Hi Sandy,",
+          "",
+          `This is a test camera alert from Breadloaf Hill (${input.cameraName}, ${timeEt}).`,
+          "When no stay is on the calendar and someone or an arriving vehicle is spotted, you will receive an email like this with the live snapshot attached.",
+          "",
+          `Open Property Cameras: ${camerasUrl}`,
+        ].join("\n"),
+        html: [
+          `<p>Hi Sandy,</p>`,
+          `<p>This is a <strong>test camera alert</strong> from Breadloaf Hill (<strong>${safeName}</strong>, ${safeTime}).</p>`,
+          `<p>When no stay is on the calendar and someone or an arriving vehicle is spotted, you will receive an email like this with the snapshot attached.</p>`,
+          `<p><img src="cid:camera-snapshot" alt="Test snapshot from ${safeName}" style="max-width:100%;border-radius:8px;border:1px solid #d6d3d1" /></p>`,
+          `<p><a href="${camerasUrl}">Open Property Cameras &amp; Archive</a></p>`,
+        ].join("\n"),
+        headers: {
+          "Auto-Submitted": "auto-generated",
+          "X-Breadloaf-Notification": "camera-alert-test",
+        },
+        attachments: [
+          {
+            filename: "camera-snapshot.jpg",
+            content: input.snapshotBuffer,
+            contentType: "image/jpeg",
+            cid: "camera-snapshot",
+          },
+        ],
+      });
+      emailSent = true;
+      emailRecipientCount = emailList.length;
+    } catch (error) {
+      console.error("[Ring Alerts] Test email failed:", error);
+    }
+  }
+
+  return {
+    emailSent,
+    emailRecipientCount,
+    smsSent,
+    smsConfigured: paidKeyConfigured,
+    smsError,
+  };
 }

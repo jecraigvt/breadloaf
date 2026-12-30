@@ -2,9 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
   ensureRingMotionWatcher,
+  getLiveCameraSnapshot,
   listCamerasStatus,
   saveManualSnapshot,
 } from "@/lib/ring-cameras";
+import { sendTestCameraAlertToSandy } from "@/lib/ring-alerts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -53,6 +55,25 @@ export async function POST(request: NextRequest) {
       }
       const event = await saveManualSnapshot(cameraId);
       return NextResponse.json({ event }, { status: 201 });
+    }
+
+    if (body.action === "test_alert") {
+      const status = await listCamerasStatus();
+      const firstCam = status.cameras[0];
+      if (!firstCam) {
+        return NextResponse.json(
+          { error: "No Ring cameras are connected right now." },
+          { status: 503 }
+        );
+      }
+      const snapshotBuffer = await getLiveCameraSnapshot(firstCam.id, {
+        forceRefresh: true,
+      });
+      const result = await sendTestCameraAlertToSandy({
+        cameraName: firstCam.name,
+        snapshotBuffer,
+      });
+      return NextResponse.json(result);
     }
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
