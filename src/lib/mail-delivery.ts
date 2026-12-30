@@ -74,7 +74,7 @@ function mailOptions(input: PropertyEmail) {
   const attachments = input.attachments;
   let attachmentBytes = 0;
   if (attachments) {
-    if (!Array.isArray(attachments) || attachments.length > 3) throw new MailDeliveryError();
+    if (!Array.isArray(attachments) || attachments.length > 6) throw new MailDeliveryError();
     for (const attachment of attachments) {
       if (
         !attachment ||

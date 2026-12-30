@@ -7,11 +7,52 @@ import {
   shouldSendPersonAlert,
 } from "./ring-cameras";
 import {
+  buildCameraAlertEmailParts,
   buildFreeSmsBody,
   normalizeUsPhoneE164,
   sendFreeSmsAlert,
 } from "./ring-alerts";
 import { buildLedgerInput } from "./bucky-ledger";
+
+test("buildCameraAlertEmailParts labels triggered and companion cameras safely", () => {
+  const buf1 = Buffer.alloc(300, 1);
+  const buf2 = Buffer.alloc(300, 2);
+  const buf3 = Buffer.alloc(300, 3);
+
+  const twoCam = buildCameraAlertEmailParts({
+    primaryCameraName: "Anex Flood",
+    primaryBuffer: buf1,
+    timeEt: "Dec 30, 3:22 PM EST",
+    companionSnapshots: [
+      { cameraId: "2", cameraName: "Great Room", indoor: true, snapshotBuffer: buf2 },
+    ],
+  });
+  assert.equal(twoCam.attachments.length, 2);
+  assert.equal(twoCam.attachments[0].filename, "camera-1-anex-flood.jpg");
+  assert.equal(twoCam.attachments[0].cid, "camera-snapshot");
+  assert.equal(twoCam.attachments[1].filename, "camera-2-great-room.jpg");
+  assert.equal(twoCam.attachments[1].cid, "companion-snapshot-1");
+  assert.equal(twoCam.companionTextLine, "Other camera views attached: Great Room");
+  const twoHtml = twoCam.htmlBlocks.join("\n");
+  assert.match(twoHtml, /Triggered camera &mdash; Anex Flood:/);
+  assert.match(twoHtml, /Other property cameras at Dec 30, 3:22 PM EST:/);
+  assert.match(twoHtml, /Great Room<\/strong> \(Indoor\)/);
+
+  const threeCam = buildCameraAlertEmailParts({
+    primaryCameraName: "Great Room",
+    primaryBuffer: buf2,
+    timeEt: "Dec 30, 3:25 PM EST",
+    companionSnapshots: [
+      { cameraId: "1", cameraName: "Anex Flood", indoor: false, snapshotBuffer: buf1 },
+      { cameraId: "3", cameraName: "Meadow / Front!", indoor: false, snapshotBuffer: buf3 },
+    ],
+  });
+  assert.equal(threeCam.attachments.length, 3);
+  assert.equal(threeCam.attachments[2].filename, "camera-3-meadow-front.jpg");
+  assert.equal(threeCam.attachments[2].cid, "companion-snapshot-2");
+  assert.equal(threeCam.companionTextLine, "Other camera views attached: Anex Flood, Meadow / Front!");
+  assert.match(threeCam.htmlBlocks.join("\n"), /Meadow \/ Front!<\/strong> \(Outdoor\)/);
+});
 
 test("buildAppSnapsNextUrl builds Ring snapshot URLs with optional freshness params", () => {
   assert.equal(
@@ -57,6 +98,8 @@ test("isIndoorCamera classifies Breadloaf Hill cameras accurately", () => {
   assert.equal(isIndoorCamera({ name: "Anex Flood", kind: "osprey_floodlight" }), false);
   assert.equal(isIndoorCamera({ name: "Great Room", kind: "stickup_cam_mini_v3" }), true);
   assert.equal(isIndoorCamera({ name: "Meadow", kind: "stickup_cam_v3" }), false);
+  assert.equal(isIndoorCamera({ name: "Meadow View", kind: "stickup_cam_v3" }), false);
+  assert.equal(isIndoorCamera({ name: "Front Meadow", kind: "stickup_cam_v3" }), false);
   assert.equal(isIndoorCamera({ name: "Front Porch", kind: "stickup_cam_mini_v3" }), false);
   assert.equal(isIndoorCamera({ name: "Back Hallway", kind: "stickup_cam" }), true);
   assert.equal(isIndoorCamera({ name: "Unnamed Cam", kind: "stickup_cam_mini_v3" }), true);

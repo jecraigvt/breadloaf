@@ -1,5 +1,97 @@
 import { prisma } from "@/lib/prisma";
-import { mailDeliveryConfigured, sendPropertyEmail } from "@/lib/mail-delivery";
+import {
+  mailDeliveryConfigured,
+  sendPropertyEmail,
+  type PropertyEmailAttachment,
+} from "@/lib/mail-delivery";
+
+export interface CompanionCameraSnapshot {
+  cameraId?: string;
+  cameraName: string;
+  indoor?: boolean;
+  snapshotBuffer: Buffer;
+}
+
+const MAX_COMPANION_SNAPSHOTS = 5;
+
+function sanitizeCameraSlug(cameraName: string): string {
+  return (
+    cameraName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "camera"
+  );
+}
+
+export function buildCameraAlertEmailParts(input: {
+  primaryCameraName: string;
+  primaryBuffer: Buffer;
+  primaryLabel?: string;
+  timeEt: string;
+  companionSnapshots?: CompanionCameraSnapshot[];
+}): {
+  attachments: PropertyEmailAttachment[];
+  htmlBlocks: string[];
+  companionTextLine: string | null;
+} {
+  const safePrimary = escapeHtml(input.primaryCameraName);
+  const safeTime = escapeHtml(input.timeEt);
+  const primaryLabel = input.primaryLabel || "Triggered camera";
+  const companions = (input.companionSnapshots || [])
+    .filter((c) => Buffer.isBuffer(c.snapshotBuffer) && c.snapshotBuffer.length > 0)
+    .slice(0, MAX_COMPANION_SNAPSHOTS);
+
+  const attachments: PropertyEmailAttachment[] = [
+    {
+      filename: `camera-1-${sanitizeCameraSlug(input.primaryCameraName)}.jpg`,
+      content: input.primaryBuffer,
+      contentType: "image/jpeg",
+      cid: "camera-snapshot",
+    },
+  ];
+
+  const htmlBlocks: string[] = [
+    `<p style="margin:14px 0 6px;font-size:13px;color:#1c1917"><strong>${escapeHtml(primaryLabel)} &mdash; ${safePrimary}:</strong></p>`,
+    `<p style="margin:0 0 8px"><img src="cid:camera-snapshot" alt="Snapshot from ${safePrimary}" style="max-width:100%;border-radius:8px;border:1px solid #d6d3d1" /></p>`,
+  ];
+
+  if (companions.length > 0) {
+    htmlBlocks.push(
+      `<hr style="border:none;border-top:1px solid #e7e5e4;margin:18px 0 12px" />`,
+      `<p style="margin:0 0 8px;font-size:13px;color:#44403c"><strong>Other property cameras at ${safeTime}:</strong></p>`
+    );
+
+    companions.forEach((comp, idx) => {
+      const cid = `companion-snapshot-${idx + 1}`;
+      const safeCompName = escapeHtml(comp.cameraName);
+      const locSuffix =
+        typeof comp.indoor === "boolean"
+          ? ` (${comp.indoor ? "Indoor" : "Outdoor"})`
+          : "";
+
+      attachments.push({
+        filename: `camera-${idx + 2}-${sanitizeCameraSlug(comp.cameraName)}.jpg`,
+        content: comp.snapshotBuffer,
+        contentType: "image/jpeg",
+        cid,
+      });
+      htmlBlocks.push(
+        `<p style="margin:12px 0 6px;font-size:13px;color:#1c1917"><strong>${safeCompName}</strong>${escapeHtml(locSuffix)}</p>`,
+        `<p style="margin:0 0 8px"><img src="cid:${cid}" alt="Companion snapshot from ${safeCompName}" style="max-width:100%;border-radius:8px;border:1px solid #d6d3d1" /></p>`
+      );
+    });
+  }
+
+  return {
+    attachments,
+    htmlBlocks,
+    companionTextLine:
+      companions.length > 0
+        ? `Other camera views attached: ${companions.map((c) => c.cameraName).join(", ")}`
+        : null,
+  };
+}
 
 const DEFAULT_SANDY_PHONE = "(802) 522-0114";
 const SMS_TIMEOUT_MS = 10_000;
@@ -170,6 +262,7 @@ export async function sendSandyCameraAlert(input: {
     clipPath?: string | null;
   };
   snapshotBuffer: Buffer;
+  companionSnapshots?: CompanionCameraSnapshot[];
 }): Promise<{ channels: string[]; questionId: string }> {
   const timeEt = formatEasternTimestamp(input.event.createdAt);
   const origin = siteOrigin();
@@ -219,42 +312,50 @@ export async function sendSandyCameraAlert(input: {
       const hasClipNote = input.event.clipPath
         ? " A 12-second video clip is saved on Breadloaf Hill."
         : "";
+      const emailParts = buildCameraAlertEmailParts({
+        primaryCameraName: input.event.cameraName,
+        primaryBuffer: input.snapshotBuffer,
+        primaryLabel: "Triggered camera",
+        timeEt,
+        companionSnapshots: input.companionSnapshots,
+      });
+      const textLines = [
+        "Hi Sandy,",
+        "",
+        `${input.event.cameraName} detected ${input.event.classification} activity on ${timeEt} while no stay is on the Breadloaf Hill calendar.`,
+        "",
+        `What the camera saw: ${input.event.summary}${hasClipNote}`,
+      ];
+      if (emailParts.companionTextLine) {
+        textLines.push(emailParts.companionTextLine);
+      }
+      textLines.push(
+        "",
+        `View the camera archive & clip: ${camerasUrl}`,
+        `Answer or snooze alerts for today: ${questionsUrl}`
+      );
       await sendPropertyEmail({
         displayName: "Breadloaf Hill",
         to: emailList,
         subject: `Breadloaf Hill Camera Alert: ${input.event.cameraName} (${timeEt})`,
-        text: [
-          "Hi Sandy,",
-          "",
-          `${input.event.cameraName} detected ${input.event.classification} activity on ${timeEt} while no stay is on the Breadloaf Hill calendar.`,
-          "",
-          `What the camera saw: ${input.event.summary}${hasClipNote}`,
-          "",
-          `View the camera archive & clip: ${camerasUrl}`,
-          `Answer or snooze alerts for today: ${questionsUrl}`,
-        ].join("\n"),
+        text: textLines.join("\n"),
         html: [
           `<p>Hi Sandy,</p>`,
           `<p><strong>${safeName}</strong> detected <strong>${escapeHtml(input.event.classification)}</strong> activity on ${safeTime} while no stay is on the Breadloaf Hill calendar.</p>`,
           `<p><strong>What the camera saw:</strong> ${safeSummary}${escapeHtml(hasClipNote)}</p>`,
-          `<p><img src="cid:camera-snapshot" alt="Snapshot from ${safeName}" style="max-width:100%;border-radius:8px;border:1px solid #d6d3d1" /></p>`,
+          ...emailParts.htmlBlocks,
           `<p><a href="${camerasUrl}">Open Property Cameras &amp; Archive</a> &middot; <a href="${questionsUrl}">Respond or Snooze Alerts Today</a></p>`,
         ].join("\n"),
         headers: {
           "Auto-Submitted": "auto-generated",
           "X-Breadloaf-Notification": "camera-alert",
         },
-        attachments: [
-          {
-            filename: "camera-snapshot.jpg",
-            content: input.snapshotBuffer,
-            contentType: "image/jpeg",
-            cid: "camera-snapshot",
-          },
-        ],
+        attachments: emailParts.attachments,
       });
       channels.push("email");
-      console.log(`[Ring Alerts] Email with snapshot sent to ${emailList.length} recipient(s)`);
+      console.log(
+        `[Ring Alerts] Email with ${emailParts.attachments.length} snapshot(s) sent to ${emailList.length} recipient(s)`
+      );
     } catch (error) {
       console.error("[Ring Alerts] Email alert failed:", error);
     }
@@ -266,6 +367,7 @@ export async function sendSandyCameraAlert(input: {
 export async function sendTestCameraAlertToSandy(input: {
   cameraName: string;
   snapshotBuffer: Buffer;
+  companionSnapshots?: CompanionCameraSnapshot[];
 }): Promise<{
   emailSent: boolean;
   emailRecipientCount: number;
@@ -303,37 +405,40 @@ export async function sendTestCameraAlertToSandy(input: {
     try {
       const safeName = escapeHtml(input.cameraName);
       const safeTime = escapeHtml(timeEt);
+      const emailParts = buildCameraAlertEmailParts({
+        primaryCameraName: input.cameraName,
+        primaryBuffer: input.snapshotBuffer,
+        primaryLabel: "Primary camera",
+        timeEt,
+        companionSnapshots: input.companionSnapshots,
+      });
+      const textLines = [
+        "Hi Sandy,",
+        "",
+        `This is a test camera alert from Breadloaf Hill (${input.cameraName}, ${timeEt}).`,
+        "When no stay is on the calendar and someone or an arriving vehicle is spotted, you will receive an email like this with snapshots from all connected cameras attached.",
+      ];
+      if (emailParts.companionTextLine) {
+        textLines.push(emailParts.companionTextLine);
+      }
+      textLines.push("", `Open Property Cameras: ${camerasUrl}`);
       await sendPropertyEmail({
         displayName: "Breadloaf Hill",
         to: emailList,
         subject: `[Test] Breadloaf Hill Camera Alert (${timeEt})`,
-        text: [
-          "Hi Sandy,",
-          "",
-          `This is a test camera alert from Breadloaf Hill (${input.cameraName}, ${timeEt}).`,
-          "When no stay is on the calendar and someone or an arriving vehicle is spotted, you will receive an email like this with the live snapshot attached.",
-          "",
-          `Open Property Cameras: ${camerasUrl}`,
-        ].join("\n"),
+        text: textLines.join("\n"),
         html: [
           `<p>Hi Sandy,</p>`,
           `<p>This is a <strong>test camera alert</strong> from Breadloaf Hill (<strong>${safeName}</strong>, ${safeTime}).</p>`,
-          `<p>When no stay is on the calendar and someone or an arriving vehicle is spotted, you will receive an email like this with the snapshot attached.</p>`,
-          `<p><img src="cid:camera-snapshot" alt="Test snapshot from ${safeName}" style="max-width:100%;border-radius:8px;border:1px solid #d6d3d1" /></p>`,
+          `<p>When no stay is on the calendar and someone or an arriving vehicle is spotted, you will receive an email like this with snapshots from all connected cameras attached.</p>`,
+          ...emailParts.htmlBlocks,
           `<p><a href="${camerasUrl}">Open Property Cameras &amp; Archive</a></p>`,
         ].join("\n"),
         headers: {
           "Auto-Submitted": "auto-generated",
           "X-Breadloaf-Notification": "camera-alert-test",
         },
-        attachments: [
-          {
-            filename: "camera-snapshot.jpg",
-            content: input.snapshotBuffer,
-            contentType: "image/jpeg",
-            cid: "camera-snapshot",
-          },
-        ],
+        attachments: emailParts.attachments,
       });
       emailSent = true;
       emailRecipientCount = emailList.length;

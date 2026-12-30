@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
   armNextMotionTest,
+  captureCompanionSnapshots,
   disarmMotionTest,
   ensureRingMotionWatcher,
   getLiveCameraSnapshot,
@@ -88,12 +89,14 @@ export async function POST(request: NextRequest) {
           { status: 503 }
         );
       }
-      const snapshotBuffer = await getLiveCameraSnapshot(firstCam.id, {
-        forceRefresh: true,
-      });
+      const [snapshotBuffer, companionSnapshots] = await Promise.all([
+        getLiveCameraSnapshot(firstCam.id, { forceRefresh: true }),
+        captureCompanionSnapshots(firstCam.id),
+      ]);
       const result = await sendTestCameraAlertToSandy({
         cameraName: firstCam.name,
         snapshotBuffer,
+        companionSnapshots,
       });
       return NextResponse.json(result);
     }

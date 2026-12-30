@@ -13,7 +13,7 @@ import { getOpenAIClient, withRetry } from "@/lib/openai-client";
 import { MODELS } from "@/lib/ai-models";
 import { propertyTodayDateKey } from "@/lib/maintenance-contract";
 import { generateId } from "@/lib/utils";
-import { sendSandyCameraAlert } from "@/lib/ring-alerts";
+import { sendSandyCameraAlert, type CompanionCameraSnapshot } from "@/lib/ring-alerts";
 
 const execFileAsync = promisify(execFile);
 
@@ -32,6 +32,9 @@ const CLIP_DURATION_SECONDS = 12;
 const CLIP_TIMEOUT_MS = 28_000;
 const RETENTION_DAYS = 60;
 const PRUNE_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const STATUS_REDISCOVER_MS = 60_000;
+const BACKGROUND_REDISCOVER_MS = 10 * 60_000;
+const COMPANION_FRESH_TIMEOUT_MS = 6_000;
 
 const INDOOR_NAME_PATTERN =
   /\b(great\s*room|living|kitchen|indoor|interior|bedroom|loft|hallway|basement)\b/i;
@@ -129,6 +132,8 @@ interface RingGlobalState {
   historyPollerTimer: ReturnType<typeof setInterval> | null;
   historySeeded: boolean;
   historyPollInFlight: boolean;
+  lastDiscoveredAt: number;
+  discoverInFlight: Promise<RingCamera[]> | null;
   testArmedUntil: number | null;
   watcherStarted: boolean;
   lastPrunedAt: number;
@@ -157,6 +162,8 @@ function state(): RingGlobalState {
       historyPollerTimer: null,
       historySeeded: false,
       historyPollInFlight: false,
+      lastDiscoveredAt: 0,
+      discoverInFlight: null,
       testArmedUntil: null,
       watcherStarted: false,
       lastPrunedAt: 0,
@@ -382,115 +389,139 @@ interface V3DeviceRaw {
 
 async function discoverCameras(api: RingApi): Promise<RingCamera[]> {
   const s = state();
-  const { RingCamera: RingCameraCtor } = await import("ring-client-api");
+  if (s.discoverInFlight) return s.discoverInFlight;
 
-  const ownedCameras: RingCamera[] = [];
-  const knownIds = new Set<number>();
+  const promise = (async () => {
+    const prevIds = new Set(s.camerasById.keys());
+    const { RingCamera: RingCameraCtor } = await import("ring-client-api");
 
-  // Use fetchRingDevices() instead of api.getCameras() so we never spawn a
-  // competing empty PushReceiver inside ring-client-api's fetchAndBuildLocations().
-  try {
-    const deviceData = await api.fetchRingDevices();
-    for (const data of deviceData.allCameras || []) {
-      if (!data || typeof data.id !== "number") continue;
-      if (knownIds.has(data.id)) continue;
-      const kind = String((data as { kind?: string }).kind || "");
-      const isDoorbot =
-        deviceData.doorbots.includes(data as typeof deviceData.doorbots[number]) ||
-        deviceData.authorizedDoorbots.includes(data as typeof deviceData.authorizedDoorbots[number]) ||
-        DOORBOT_KIND_PATTERN.test(kind);
-      ownedCameras.push(new RingCameraCtor(data, isDoorbot, api.restClient, false));
-      knownIds.add(data.id);
-    }
-  } catch (err) {
-    console.warn("[Ring] Legacy fetchRingDevices() failed, trying v3 discovery:", err);
-  }
+    const ownedCameras: RingCamera[] = [];
+    const knownIds = new Set<number>();
 
-  const sharedOnly: RingCamera[] = [];
-
-  try {
-    const devResp = await api.restClient.request<{ devices?: V3DeviceRaw[] }>({
-      url: "https://api.ring.com/device_info/v3/devices",
-      timeout: 15_000,
-    });
-    const devices = devResp?.devices || [];
-    for (const raw of devices) {
-      if (!raw || typeof raw.id !== "number") continue;
-      if (knownIds.has(raw.id)) continue;
-      const kind = String(raw.kind || "");
-      if (!looksLikeCameraKind(kind)) continue;
-
-      const normalized: V3DeviceRaw = {
-        ...raw,
-        settings: raw.settings || {},
-      };
-      if (
-        (normalized.battery_life === undefined || normalized.battery_life === null) &&
-        normalized.health?.battery_percentage !== undefined &&
-        normalized.health?.battery_percentage !== null
-      ) {
-        const pct = Number(normalized.health.battery_percentage);
-        if (Number.isFinite(pct)) normalized.battery_life = pct;
-      }
-
-      const isDoorbot = DOORBOT_KIND_PATTERN.test(kind);
-      const cam = new RingCameraCtor(
-        normalized as unknown as ConstructorParameters<typeof RingCameraCtor>[0],
-        isDoorbot,
-        api.restClient,
-        false
-      );
-      sharedOnly.push(cam);
-      knownIds.add(raw.id);
-    }
-  } catch (err) {
-    console.warn("[Ring] v3 device_info discovery failed:", err);
-  }
-
-  const allCameras = [...ownedCameras, ...sharedOnly];
-  s.camerasById = new Map(allCameras.map((c) => [String(c.id), c]));
-  s.cameraInfos = allCameras.map(toCameraInfo);
-
-  const unregistered = allCameras.filter((c) => !s.pushRegisteredIds.has(c.id));
-  if (unregistered.length > 0) {
+    // Use fetchRingDevices() instead of api.getCameras() so we never spawn a
+    // competing empty PushReceiver inside ring-client-api's fetchAndBuildLocations().
     try {
-      const apiInternal = api as unknown as {
-        registerPushReceiver?: (cams: RingCamera[], intercoms: unknown[]) => Promise<void>;
-      };
-      if (typeof apiInternal.registerPushReceiver === "function") {
-        await apiInternal.registerPushReceiver(allCameras, []);
-        for (const c of allCameras) s.pushRegisteredIds.add(c.id);
-        console.log(
-          `[Ring] Registered unified push receiver for ${allCameras.length} camera(s)`
-        );
+      const deviceData = await api.fetchRingDevices();
+      for (const data of deviceData.allCameras || []) {
+        if (!data || typeof data.id !== "number") continue;
+        if (knownIds.has(data.id)) continue;
+        const kind = String((data as { kind?: string }).kind || "");
+        const isDoorbot =
+          deviceData.doorbots.includes(data as typeof deviceData.doorbots[number]) ||
+          deviceData.authorizedDoorbots.includes(data as typeof deviceData.authorizedDoorbots[number]) ||
+          DOORBOT_KIND_PATTERN.test(kind);
+        ownedCameras.push(new RingCameraCtor(data, isDoorbot, api.restClient, false));
+        knownIds.add(data.id);
       }
     } catch (err) {
-      console.error("[Ring] Failed to register push receiver:", err);
+      console.warn("[Ring] Legacy fetchRingDevices() failed, trying v3 discovery:", err);
+    }
+
+    const sharedOnly: RingCamera[] = [];
+
+    try {
+      const devResp = await api.restClient.request<{ devices?: V3DeviceRaw[] }>({
+        url: "https://api.ring.com/device_info/v3/devices",
+        timeout: 15_000,
+      });
+      const devices = devResp?.devices || [];
+      for (const raw of devices) {
+        if (!raw || typeof raw.id !== "number") continue;
+        if (knownIds.has(raw.id)) continue;
+        const kind = String(raw.kind || "");
+        if (!looksLikeCameraKind(kind)) continue;
+
+        const normalized: V3DeviceRaw = {
+          ...raw,
+          settings: raw.settings || {},
+        };
+        if (
+          (normalized.battery_life === undefined || normalized.battery_life === null) &&
+          normalized.health?.battery_percentage !== undefined &&
+          normalized.health?.battery_percentage !== null
+        ) {
+          const pct = Number(normalized.health.battery_percentage);
+          if (Number.isFinite(pct)) normalized.battery_life = pct;
+        }
+
+        const isDoorbot = DOORBOT_KIND_PATTERN.test(kind);
+        const cam = new RingCameraCtor(
+          normalized as unknown as ConstructorParameters<typeof RingCameraCtor>[0],
+          isDoorbot,
+          api.restClient,
+          false
+        );
+        sharedOnly.push(cam);
+        knownIds.add(raw.id);
+      }
+    } catch (err) {
+      console.warn("[Ring] v3 device_info discovery failed:", err);
+    }
+
+    const allCameras = [...ownedCameras, ...sharedOnly];
+    s.camerasById = new Map(allCameras.map((c) => [String(c.id), c]));
+    s.cameraInfos = allCameras.map(toCameraInfo);
+    s.lastDiscoveredAt = Date.now();
+
+    if (prevIds.size > 0) {
+      const added = s.cameraInfos.filter((c) => !prevIds.has(c.id));
+      if (added.length > 0) {
+        console.log(
+          `[Ring] Newly discovered camera(s): ${added.map((c) => c.name).join(", ")}`
+        );
+      }
+    }
+
+    const unregistered = allCameras.filter((c) => !s.pushRegisteredIds.has(c.id));
+    if (unregistered.length > 0) {
+      try {
+        const apiInternal = api as unknown as {
+          registerPushReceiver?: (cams: RingCamera[], intercoms: unknown[]) => Promise<void>;
+        };
+        if (typeof apiInternal.registerPushReceiver === "function") {
+          await apiInternal.registerPushReceiver(allCameras, []);
+          for (const c of allCameras) s.pushRegisteredIds.add(c.id);
+          console.log(
+            `[Ring] Registered unified push receiver for ${allCameras.length} camera(s)`
+          );
+        }
+      } catch (err) {
+        console.error("[Ring] Failed to register push receiver:", err);
+      }
+    }
+
+    for (const cam of allCameras) {
+      if (s.subscribedCameraIds.has(cam.id)) continue;
+      s.subscribedCameraIds.add(cam.id);
+
+      cam.subscribeToMotionEvents().catch((err) => {
+        console.warn(`[Ring] Motion subscribe failed for ${cam.name}:`, err);
+      });
+
+      cam.onNewNotification.subscribe((notification) => {
+        const category = (notification as { android_config?: { category?: string } })?.android_config?.category || "unknown";
+        console.log(`[Ring] Push notification on ${cam.name}: ${category}`);
+      });
+
+      cam.onMotionStarted.subscribe(() => {
+        console.log(`[Ring] Motion started on ${cam.name}`);
+        void handleCameraMotion(cam).catch((err) => {
+          console.error(`[Ring] Motion handler failed for ${cam.name}:`, err);
+        });
+      });
+    }
+
+    return allCameras;
+  })();
+
+  s.discoverInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (s.discoverInFlight === promise) {
+      s.discoverInFlight = null;
     }
   }
-
-  for (const cam of allCameras) {
-    if (s.subscribedCameraIds.has(cam.id)) continue;
-    s.subscribedCameraIds.add(cam.id);
-
-    cam.subscribeToMotionEvents().catch((err) => {
-      console.warn(`[Ring] Motion subscribe failed for ${cam.name}:`, err);
-    });
-
-    cam.onNewNotification.subscribe((notification) => {
-      const category = (notification as { android_config?: { category?: string } })?.android_config?.category || "unknown";
-      console.log(`[Ring] Push notification on ${cam.name}: ${category}`);
-    });
-
-    cam.onMotionStarted.subscribe(() => {
-      console.log(`[Ring] Motion started on ${cam.name}`);
-      void handleCameraMotion(cam).catch((err) => {
-        console.error(`[Ring] Motion handler failed for ${cam.name}:`, err);
-      });
-    });
-  }
-
-  return allCameras;
 }
 
 async function getRingApi(): Promise<RingApi | null> {
@@ -621,6 +652,11 @@ function recordSeenEventId(eventId: string): void {
 async function pollV3MotionHistory(api: RingApi): Promise<void> {
   const s = state();
   if (s.historyPollInFlight) return;
+  if (Date.now() - s.lastDiscoveredAt > BACKGROUND_REDISCOVER_MS) {
+    await discoverCameras(api).catch((err) => {
+      console.warn("[Ring] Background rediscovery warning:", err);
+    });
+  }
   if (s.camerasById.size === 0) return;
 
   const armed = Boolean(s.testArmedUntil && s.testArmedUntil > Date.now());
@@ -1214,6 +1250,7 @@ async function handleCameraMotion(
           .catch(() => {});
       }
 
+      const companionSnapshots = await captureCompanionSnapshots(info.id);
       const alert = await sendSandyCameraAlert({
         event: {
           id: created.id,
@@ -1224,6 +1261,7 @@ async function handleCameraMotion(
           clipPath: created.clipPath,
         },
         snapshotBuffer: snapshot,
+        companionSnapshots,
       });
 
       channels = alert.channels;
@@ -1272,11 +1310,72 @@ export async function simulateCameraMotionTest(cameraId: string): Promise<Motion
 
 // ─── Public API for routes & Bucky ───────────────────────────────
 
+export async function captureCompanionSnapshots(
+  excludeCameraId: string
+): Promise<CompanionCameraSnapshot[]> {
+  const s = state();
+  const api = await getRingApi();
+  if (!api) return [];
+
+  const companions = s.cameraInfos
+    .filter((c) => c.id !== excludeCameraId && !c.isOffline)
+    .slice(0, 5);
+
+  const results = await Promise.all(
+    companions.map(async (comp): Promise<CompanionCameraSnapshot | null> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const snapshotBuffer = await Promise.race([
+          getLiveCameraSnapshot(comp.id, { forceRefresh: true }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error("Companion fresh capture timed out")),
+              COMPANION_FRESH_TIMEOUT_MS
+            );
+          }),
+        ]);
+        return {
+          cameraId: comp.id,
+          cameraName: comp.name,
+          indoor: comp.indoor,
+          snapshotBuffer,
+        };
+      } catch {
+        try {
+          const fallbackBuffer = await getLiveCameraSnapshot(comp.id, {
+            forceRefresh: false,
+          });
+          return {
+            cameraId: comp.id,
+            cameraName: comp.name,
+            indoor: comp.indoor,
+            snapshotBuffer: fallbackBuffer,
+          };
+        } catch (err) {
+          console.warn(
+            `[Ring Snapshot] Companion ${comp.name} skipped for alert email:`,
+            err instanceof Error ? err.message : String(err)
+          );
+          return null;
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    })
+  );
+
+  return results.filter((item): item is CompanionCameraSnapshot => item !== null);
+}
+
 export async function listCamerasStatus() {
   const s = state();
   const configured = ringConfigured();
   if (configured && !s.api) {
     await getRingApi();
+  } else if (s.api && Date.now() - s.lastDiscoveredAt > STATUS_REDISCOVER_MS) {
+    await discoverCameras(s.api).catch((err) => {
+      console.warn("[Ring] Rediscovery warning:", err);
+    });
   }
 
   const [stayActive, conn, wildlifeCount, activityCount] = await Promise.all([
@@ -1450,6 +1549,7 @@ export async function inspectCamerasForBucky(input: {
           (query.includes("indoor") && c.indoor) ||
           (query.includes("outdoor") && !c.indoor) ||
           (query.includes("driveway") && !c.indoor) ||
+          (query.includes("front") && !c.indoor) ||
           (query.includes("kitchen") && c.indoor) ||
           (query.includes("living") && c.indoor)
       )
