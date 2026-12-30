@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   BookmarkPlus,
   Send,
+  Zap,
 } from "lucide-react";
 
 interface CameraInfo {
@@ -35,6 +36,7 @@ interface CamerasStatus {
   lastConnectedAt: string | null;
   stayActive: boolean;
   snoozedUntil: string | null;
+  testArmedUntil: string | null;
   cameras: CameraInfo[];
   counts: { wildlife: number; activity: number };
 }
@@ -215,6 +217,67 @@ export default function CamerasPage() {
     }
   };
 
+  const handleArmMotionTest = async (arm: boolean) => {
+    if (busyId) return;
+    setBusyId("arm-test");
+    setNotice(null);
+    try {
+      const res = await fetch("/api/cameras", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: arm ? "arm_motion_test" : "disarm_motion_test" }),
+      });
+      if (!res.ok) throw new Error("Failed to update walk-by test");
+      await loadStatus();
+      setNotice(
+        arm
+          ? "Walk-by test armed for 10 minutes! Walk or wave in front of Great Room or Anex Flood once to run the full AI + 12s clip + SMS + Email pipeline (auto-disarms after 1 trigger)."
+          : "Walk-by test cancelled."
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not update walk-by test.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSimulateMotion = async (cam: CameraInfo) => {
+    if (busyId) return;
+    setBusyId(`sim-${cam.id}`);
+    setNotice(`Running full motion test on ${cam.name} (snapshot + 12s clip + AI vision)…`);
+    try {
+      const res = await fetch("/api/cameras", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "simulate_motion", cameraId: cam.id }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        classification?: string;
+        summary?: string;
+        clipCaptured?: boolean;
+        alertSent?: boolean;
+        channels?: string[];
+      };
+      if (!res.ok) throw new Error(data.error || "Simulated motion test failed");
+      const clipText = data.clipCaptured ? "12s clip saved" : "snapshot saved (clip unavailable)";
+      const alertText = data.alertSent
+        ? `Alert sent to Sandy (${(data.channels || []).join(" + ")})`
+        : data.classification === "person" || data.classification === "vehicle"
+          ? "No alert channel sent"
+          : "No alert sent (not classified as person/vehicle)";
+      setNotice(
+        `${cam.name} test → ${data.classification}: ${data.summary} (${clipText}; ${alertText}).`
+      );
+      setFilter("all");
+      await Promise.all([loadEvents("all"), loadStatus()]);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : `Could not run motion test on ${cam.name}.`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleTogglePin = async (event: CameraEvent) => {
     if (busyId) return;
     setBusyId(`pin-${event.id}`);
@@ -337,24 +400,49 @@ export default function CamerasPage() {
               </p>
             )}
 
+            {status.testArmedUntil && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <strong>Walk-by test armed until {formatSnoozeUntil(status.testArmedUntil)} ET</strong> — walk in front of any camera once to trigger the full AI + 12s clip + SMS + Email alert, even during an active stay. Auto-disarms after 1 trigger.
+              </div>
+            )}
+
             {status.configured && status.cameras.length > 0 && (
               <div className="pt-2 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2">
                 <p className="text-[11px] text-stone-500">
-                  Test Sandy&apos;s camera alert (email with snapshot; SMS when <code>TEXTBELT_API_KEY</code> is set).
+                  Test alerts or arm a 1-shot physical walk-by test (even during a stay).
                 </p>
-                <button
-                  type="button"
-                  onClick={() => void handleSendTestAlert()}
-                  disabled={busyId === "test-alert"}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 flex-shrink-0"
-                >
-                  {busyId === "test-alert" ? (
-                    <Loader2 size={12} className="animate-spin" />
-                  ) : (
-                    <Send size={12} />
-                  )}
-                  Send Test Alert
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleArmMotionTest(!status.testArmedUntil)}
+                    disabled={busyId === "arm-test"}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 flex-shrink-0 ${
+                      status.testArmedUntil
+                        ? "border-amber-400 bg-amber-100 text-amber-900 hover:bg-amber-200"
+                        : "border-green-300 bg-green-50 text-green-900 hover:bg-green-100"
+                    }`}
+                  >
+                    {busyId === "arm-test" ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <Zap size={12} />
+                    )}
+                    {status.testArmedUntil ? "Cancel Walk-By Test" : "Arm Physical Walk-By Test (10m)"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSendTestAlert()}
+                    disabled={busyId === "test-alert"}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 flex-shrink-0"
+                  >
+                    {busyId === "test-alert" ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <Send size={12} />
+                    )}
+                    Send Test Alert
+                  </button>
+                </div>
               </div>
             )}
           </section>
@@ -397,7 +485,7 @@ export default function CamerasPage() {
                           </span>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => refreshCamera(cam.id)}
@@ -405,6 +493,19 @@ export default function CamerasPage() {
                         >
                           <RefreshCw size={12} />
                           Refresh
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSimulateMotion(cam)}
+                          disabled={busyId === `sim-${cam.id}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-green-200 bg-green-50 px-2.5 py-1.5 text-xs font-medium text-green-900 hover:bg-green-100 disabled:opacity-50"
+                        >
+                          {busyId === `sim-${cam.id}` ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <Zap size={12} />
+                          )}
+                          Test Motion
                         </button>
                         <button
                           type="button"

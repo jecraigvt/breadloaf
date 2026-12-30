@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
+  armNextMotionTest,
+  disarmMotionTest,
   ensureRingMotionWatcher,
   getLiveCameraSnapshot,
   listCamerasStatus,
   saveManualSnapshot,
+  simulateCameraMotionTest,
 } from "@/lib/ring-cameras";
 import { sendTestCameraAlertToSandy } from "@/lib/ring-alerts";
 
@@ -55,6 +58,25 @@ export async function POST(request: NextRequest) {
       }
       const event = await saveManualSnapshot(cameraId);
       return NextResponse.json({ event }, { status: 201 });
+    }
+
+    if (body.action === "arm_motion_test") {
+      const testArmedUntil = armNextMotionTest(10);
+      return NextResponse.json({ testArmedUntil });
+    }
+
+    if (body.action === "disarm_motion_test") {
+      disarmMotionTest();
+      return NextResponse.json({ testArmedUntil: null });
+    }
+
+    if (body.action === "simulate_motion") {
+      const cameraId = String(body.cameraId || "").trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(cameraId)) {
+        return NextResponse.json({ error: "Valid cameraId required" }, { status: 400 });
+      }
+      const result = await simulateCameraMotionTest(cameraId);
+      return NextResponse.json(result);
     }
 
     if (body.action === "test_alert") {

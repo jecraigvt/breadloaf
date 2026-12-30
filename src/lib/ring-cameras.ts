@@ -106,7 +106,8 @@ interface RingGlobalState {
   inFlightSnapshots: Map<string, Promise<Buffer>>;
   motionDebounce: Map<string, number>;
   subscribedCameraIds: Set<number>;
-  pushRegisteredSharedIds: Set<number>;
+  pushRegisteredIds: Set<number>;
+  testArmedUntil: number | null;
   watcherStarted: boolean;
   lastPrunedAt: number;
   ffmpegAvailable: boolean | null;
@@ -128,7 +129,8 @@ function state(): RingGlobalState {
       inFlightSnapshots: new Map(),
       motionDebounce: new Map(),
       subscribedCameraIds: new Set(),
-      pushRegisteredSharedIds: new Set(),
+      pushRegisteredIds: new Set(),
+      testArmedUntil: null,
       watcherStarted: false,
       lastPrunedAt: 0,
       ffmpegAvailable: null,
@@ -172,6 +174,20 @@ export function shouldSendPersonAlert(input: {
     return false;
   }
   return true;
+}
+
+export function armNextMotionTest(minutes = 10): string {
+  const s = state();
+  const safeMinutes = Number.isFinite(minutes)
+    ? Math.min(Math.max(minutes, 1), 60)
+    : 10;
+  const until = Date.now() + safeMinutes * 60_000;
+  s.testArmedUntil = until;
+  return new Date(until).toISOString();
+}
+
+export function disarmMotionTest(): void {
+  state().testArmedUntil = null;
 }
 
 // ─── Configuration & Calendar checks ────────────────────────────
@@ -314,14 +330,28 @@ async function discoverCameras(api: RingApi): Promise<RingCamera[]> {
   const s = state();
   const { RingCamera: RingCameraCtor } = await import("ring-client-api");
 
-  let ownedCameras: RingCamera[] = [];
+  const ownedCameras: RingCamera[] = [];
+  const knownIds = new Set<number>();
+
+  // Use fetchRingDevices() instead of api.getCameras() so we never spawn a
+  // competing empty PushReceiver inside ring-client-api's fetchAndBuildLocations().
   try {
-    ownedCameras = await api.getCameras();
+    const deviceData = await api.fetchRingDevices();
+    for (const data of deviceData.allCameras || []) {
+      if (!data || typeof data.id !== "number") continue;
+      if (knownIds.has(data.id)) continue;
+      const kind = String((data as { kind?: string }).kind || "");
+      const isDoorbot =
+        deviceData.doorbots.includes(data as typeof deviceData.doorbots[number]) ||
+        deviceData.authorizedDoorbots.includes(data as typeof deviceData.authorizedDoorbots[number]) ||
+        DOORBOT_KIND_PATTERN.test(kind);
+      ownedCameras.push(new RingCameraCtor(data, isDoorbot, api.restClient, false));
+      knownIds.add(data.id);
+    }
   } catch (err) {
-    console.warn("[Ring] Legacy getCameras() failed, trying v3 discovery:", err);
+    console.warn("[Ring] Legacy fetchRingDevices() failed, trying v3 discovery:", err);
   }
 
-  const knownIds = new Set<number>(ownedCameras.map((c) => c.id));
   const sharedOnly: RingCamera[] = [];
 
   try {
@@ -367,23 +397,21 @@ async function discoverCameras(api: RingApi): Promise<RingCamera[]> {
   s.camerasById = new Map(allCameras.map((c) => [String(c.id), c]));
   s.cameraInfos = allCameras.map(toCameraInfo);
 
-  const unregisteredShared = sharedOnly.filter(
-    (c) => !s.pushRegisteredSharedIds.has(c.id)
-  );
-  if (unregisteredShared.length > 0) {
+  const unregistered = allCameras.filter((c) => !s.pushRegisteredIds.has(c.id));
+  if (unregistered.length > 0) {
     try {
       const apiInternal = api as unknown as {
         registerPushReceiver?: (cams: RingCamera[], intercoms: unknown[]) => Promise<void>;
       };
       if (typeof apiInternal.registerPushReceiver === "function") {
-        await apiInternal.registerPushReceiver(unregisteredShared, []);
-        for (const c of unregisteredShared) s.pushRegisteredSharedIds.add(c.id);
+        await apiInternal.registerPushReceiver(allCameras, []);
+        for (const c of allCameras) s.pushRegisteredIds.add(c.id);
         console.log(
-          `[Ring] Registered push receiver for ${unregisteredShared.length} shared v3 camera(s)`
+          `[Ring] Registered unified push receiver for ${allCameras.length} camera(s)`
         );
       }
     } catch (err) {
-      console.error("[Ring] Failed to register push receiver for shared cameras:", err);
+      console.error("[Ring] Failed to register push receiver:", err);
     }
   }
 
@@ -395,7 +423,13 @@ async function discoverCameras(api: RingApi): Promise<RingCamera[]> {
       console.warn(`[Ring] Motion subscribe failed for ${cam.name}:`, err);
     });
 
+    cam.onNewNotification.subscribe((notification) => {
+      const category = (notification as { android_config?: { category?: string } })?.android_config?.category || "unknown";
+      console.log(`[Ring] Push notification on ${cam.name}: ${category}`);
+    });
+
     cam.onMotionStarted.subscribe(() => {
+      console.log(`[Ring] Motion started on ${cam.name}`);
       void handleCameraMotion(cam).catch((err) => {
         console.error(`[Ring] Motion handler failed for ${cam.name}:`, err);
       });
@@ -594,16 +628,65 @@ async function pruneOldCameraEvents(): Promise<void> {
   }
 }
 
-async function handleCameraMotion(cam: RingCamera): Promise<void> {
+export interface MotionHandleResult {
+  cameraName: string;
+  classification: string;
+  summary: string;
+  eventId: string | null;
+  clipCaptured: boolean;
+  alertSent: boolean;
+  channels: string[];
+  skippedReason?: string;
+}
+
+async function handleCameraMotion(
+  cam: RingCamera,
+  options: { forceTest?: boolean } = {}
+): Promise<MotionHandleResult> {
   const s = state();
   const key = String(cam.id);
-  const last = s.motionDebounce.get(key) ?? 0;
-  if (Date.now() - last < MOTION_DEBOUNCE_MS) return;
-  s.motionDebounce.set(key, Date.now());
+  const armedTest = Boolean(
+    options.forceTest || (s.testArmedUntil && s.testArmedUntil > Date.now())
+  );
+  const info = toCameraInfo(cam);
 
-  // Privacy invariant: when a stay is active on the calendar, exit before capturing anything.
-  const stayActive = await hasActiveStayNow();
-  if (stayActive) return;
+  if (armedTest && !options.forceTest) {
+    // One-shot walk-by test: disarm immediately so only this single trigger bypasses stay privacy.
+    s.testArmedUntil = null;
+    console.log(`[Ring] Armed walk-by test triggered on ${info.name} — disarmed`);
+  }
+
+  if (!armedTest) {
+    const last = s.motionDebounce.get(key) ?? 0;
+    if (Date.now() - last < MOTION_DEBOUNCE_MS) {
+      return {
+        cameraName: info.name,
+        classification: "skipped",
+        summary: "Debounced duplicate motion event.",
+        eventId: null,
+        clipCaptured: false,
+        alertSent: false,
+        channels: [],
+        skippedReason: "debounced",
+      };
+    }
+    s.motionDebounce.set(key, Date.now());
+
+    // Privacy invariant: when a stay is active on the calendar, exit before capturing anything.
+    const stayActive = await hasActiveStayNow();
+    if (stayActive) {
+      return {
+        cameraName: info.name,
+        classification: "skipped",
+        summary: "Family stay active — motion skipped for privacy.",
+        eventId: null,
+        clipCaptured: false,
+        alertSent: false,
+        channels: [],
+        skippedReason: "stay_active",
+      };
+    }
+  }
 
   const eventId = generateId();
   const snapFileName = `ring-snap-${eventId}.jpg`;
@@ -614,8 +697,6 @@ async function handleCameraMotion(cam: RingCamera): Promise<void> {
   await mkdir(UPLOADS_DIR, { recursive: true });
   await writeFile(path.join(UPLOADS_DIR, snapFileName), snapshot);
   s.snapshotCache.set(key, { buffer: snapshot, fetchedAt: Date.now() });
-
-  const info = toCameraInfo(cam);
 
   const [analysis, clipPath] = await Promise.all([
     analyzeMotionFrame({
@@ -634,10 +715,19 @@ async function handleCameraMotion(cam: RingCamera): Promise<void> {
     captureClipIfFfmpegAvailable(cam, clipFileName),
   ]);
 
-  if (analysis.classification === "clear" || analysis.confidence < 0.45) {
+  if (!armedTest && (analysis.classification === "clear" || analysis.confidence < 0.45)) {
     await unlinkUpload(snapPath);
     await unlinkUpload(clipPath);
-    return;
+    return {
+      cameraName: info.name,
+      classification: analysis.classification,
+      summary: analysis.summary,
+      eventId: null,
+      clipCaptured: false,
+      alertSent: false,
+      channels: [],
+      skippedReason: "clear",
+    };
   }
 
   const isWildlife = analysis.classification === "wildlife";
@@ -645,17 +735,20 @@ async function handleCameraMotion(cam: RingCamera): Promise<void> {
     data: {
       cameraId: info.id,
       cameraName: info.name,
-      trigger: "motion",
+      trigger: options.forceTest ? "test" : "motion",
       classification: analysis.classification,
       species: analysis.species || null,
       summary: analysis.summary,
       confidence: analysis.confidence,
       snapshotPath: snapPath,
       clipPath,
-      stayActive: false,
+      stayActive: armedTest ? await hasActiveStayNow().catch(() => false) : false,
       pinned: isWildlife,
     },
   });
+
+  let alertSent = false;
+  let channels: string[] = [];
 
   if (analysis.classification === "person" || analysis.classification === "vehicle") {
     const conn = await prisma.ringConnection.findUnique({
@@ -663,22 +756,26 @@ async function handleCameraMotion(cam: RingCamera): Promise<void> {
       select: { snoozedUntil: true, lastPersonAlertAt: true },
     });
     const now = new Date();
-    const shouldAlert = shouldSendPersonAlert({
-      classification: analysis.classification,
-      confidence: analysis.confidence,
-      stayActive: false,
-      snoozedUntil: conn?.snoozedUntil,
-      lastPersonAlertAt: conn?.lastPersonAlertAt,
-      now,
-    });
+    const shouldAlert = armedTest
+      ? analysis.confidence >= 0.45
+      : shouldSendPersonAlert({
+          classification: analysis.classification,
+          confidence: analysis.confidence,
+          stayActive: false,
+          snoozedUntil: conn?.snoozedUntil,
+          lastPersonAlertAt: conn?.lastPersonAlertAt,
+          now,
+        });
 
     if (shouldAlert) {
-      await prisma.ringConnection
-        .update({
-          where: { id: RING_CONNECTION_ID },
-          data: { lastPersonAlertAt: now },
-        })
-        .catch(() => {});
+      if (!armedTest) {
+        await prisma.ringConnection
+          .update({
+            where: { id: RING_CONNECTION_ID },
+            data: { lastPersonAlertAt: now },
+          })
+          .catch(() => {});
+      }
 
       const alert = await sendSandyCameraAlert({
         event: {
@@ -692,11 +789,14 @@ async function handleCameraMotion(cam: RingCamera): Promise<void> {
         snapshotBuffer: snapshot,
       });
 
+      channels = alert.channels;
+      alertSent = channels.length > 0;
+
       await prisma.cameraEvent.update({
         where: { id: created.id },
         data: {
-          alertSent: alert.channels.length > 0,
-          alertChannels: alert.channels.length > 0 ? alert.channels.join(",") : null,
+          alertSent,
+          alertChannels: channels.length > 0 ? channels.join(",") : null,
           questionId: alert.questionId,
         },
       });
@@ -704,6 +804,33 @@ async function handleCameraMotion(cam: RingCamera): Promise<void> {
   }
 
   void pruneOldCameraEvents();
+
+  return {
+    cameraName: info.name,
+    classification: analysis.classification,
+    summary: analysis.summary,
+    eventId: created.id,
+    clipCaptured: Boolean(clipPath),
+    alertSent,
+    channels,
+  };
+}
+
+export async function simulateCameraMotionTest(cameraId: string): Promise<MotionHandleResult> {
+  const s = state();
+  const api = await getRingApi();
+  if (!api) {
+    throw new Error(s.lastError || "Ring cameras are not connected");
+  }
+  let cam = s.camerasById.get(cameraId);
+  if (!cam) {
+    await discoverCameras(api);
+    cam = s.camerasById.get(cameraId);
+  }
+  if (!cam) {
+    throw new Error(`Camera ${cameraId} not found`);
+  }
+  return handleCameraMotion(cam, { forceTest: true });
 }
 
 // ─── Public API for routes & Bucky ───────────────────────────────
@@ -738,6 +865,10 @@ export async function listCamerasStatus() {
     snoozedUntil:
       conn?.snoozedUntil && conn.snoozedUntil.getTime() > Date.now()
         ? conn.snoozedUntil.toISOString()
+        : null,
+    testArmedUntil:
+      s.testArmedUntil && s.testArmedUntil > Date.now()
+        ? new Date(s.testArmedUntil).toISOString()
         : null,
     cameras: s.cameraInfos,
     counts: {
