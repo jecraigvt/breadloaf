@@ -4,6 +4,10 @@ import { mailDeliveryConfigured, sendPropertyEmail } from "@/lib/mail-delivery";
 const DEFAULT_SANDY_PHONE = "(802) 522-0114";
 const SMS_TIMEOUT_MS = 10_000;
 
+function smsSenderName(): string {
+  return process.env.TEXTBELT_SENDER_NAME?.trim() || "Jeremy Craig";
+}
+
 export const CAMERA_ALERT_OPTIONS = [
   "Contractor / plow / delivery — snooze alerts today",
   "Unrecorded family stay — I will add to calendar",
@@ -52,12 +56,13 @@ export function buildFreeSmsBody(input: {
   siteOrigin?: string;
 }): string {
   const label = input.classification === "vehicle" ? "vehicle activity" : "a person";
+  const sender = smsSenderName();
   if (!input.paidKeyConfigured) {
-    // Textbelt's free tier (key="textbelt") rejects messages containing URLs or domain names.
-    return `Breadloaf Hill Alert: ${input.cameraName} spotted ${label} (${input.timeEt}) with no stay on the calendar. Check your email or the Ring app for the camera photo.`;
+    // Textbelt blocks URLs unless the API key is explicitly whitelisted.
+    return `Breadloaf Hill Alert (${sender}): ${input.cameraName} spotted ${label} (${input.timeEt}) with no stay on the calendar. Check your email or the Ring app for the camera photo.`;
   }
   const base = (input.siteOrigin || siteOrigin()).replace(/\/$/, "");
-  return `Breadloaf Hill Alert: ${input.cameraName} spotted ${label} (${input.timeEt}) with no stay on the calendar. View snapshot: ${base}/cameras`;
+  return `Breadloaf Hill Alert (${sender}): ${input.cameraName} spotted ${label} (${input.timeEt}) with no stay on the calendar. View snapshot: ${base}/cameras`;
 }
 
 export async function sendFreeSmsAlert(
@@ -81,6 +86,7 @@ export async function sendFreeSmsAlert(
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({
         phone: normalizedPhone,
+        sender: smsSenderName(),
         message: input.message,
         key,
       }),
@@ -188,11 +194,12 @@ export async function sendSandyCameraAlert(input: {
   const paidKeyConfigured = Boolean(process.env.TEXTBELT_API_KEY?.trim());
 
   if (phone && paidKeyConfigured) {
+    const allowUrls = process.env.TEXTBELT_ALLOW_URLS === "true";
     const smsText = buildFreeSmsBody({
       cameraName: input.event.cameraName,
       classification: input.event.classification,
       timeEt,
-      paidKeyConfigured,
+      paidKeyConfigured: allowUrls,
       siteOrigin: origin,
     });
     const smsResult = await sendFreeSmsAlert({ phone, message: smsText });
@@ -276,9 +283,14 @@ export async function sendTestCameraAlertToSandy(input: {
   let smsError: string | undefined;
 
   if (phone && paidKeyConfigured) {
+    const allowUrls = process.env.TEXTBELT_ALLOW_URLS === "true";
+    const sender = smsSenderName();
+    const smsText = allowUrls
+      ? `Breadloaf Hill Test (${sender}): Camera alerts are live (${input.cameraName}, ${timeEt}). View cameras: ${camerasUrl}`
+      : `Breadloaf Hill Test (${sender}): Camera alerts are live (${input.cameraName}, ${timeEt}). Check your email or the Ring app for the camera photo.`;
     const smsResult = await sendFreeSmsAlert({
       phone,
-      message: `Breadloaf Hill [Test]: Camera alerts are live (${input.cameraName}, ${timeEt}). View cameras: ${camerasUrl}`,
+      message: smsText,
     });
     smsSent = smsResult.sent;
     smsError = smsResult.error;
