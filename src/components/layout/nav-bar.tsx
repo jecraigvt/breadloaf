@@ -58,6 +58,9 @@ const navItems = [
 export function NavBar() {
   const pathname = usePathname();
 
+  // Keep the sign-in steps clear; their public help links remain on the page.
+  if (pathname === "/login" || pathname.startsWith("/login/")) return null;
+
   return (
     <div className="nav-chrome">
       <IdentityGate />
