@@ -31,9 +31,12 @@ function SignIn() {
   const [sent, setSent] = useState(false);
   const [resent, setResent] = useState(false);
   const [resendSeconds, setResendSeconds] = useState(0);
+  const [cooldownEmail, setCooldownEmail] = useState("");
   const [error, setError] = useState("");
   const emailRef = useRef<HTMLInputElement>(null);
   const sentHeadingRef = useRef<HTMLHeadingElement>(null);
+  const normalizedEmail = email.trim().toLowerCase();
+  const activeResendSeconds = normalizedEmail === cooldownEmail ? resendSeconds : 0;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -69,25 +72,28 @@ function SignIn() {
 
   async function sendLink(event?: FormEvent) {
     event?.preventDefault();
-    if (busy || resendSeconds > 0) return;
+    if (busy || activeResendSeconds > 0) return;
+    const requestedEmail = email.trim();
     setBusy(true);
     setError("");
     try {
       const response = await fetch("/api/auth/link", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: email.trim(), from: destination }),
+        body: JSON.stringify({ email: requestedEmail, from: destination }),
       });
       const data = await response.json();
       if (!response.ok) {
         if (response.status === 429) {
           const retryAfter = Number(response.headers.get("Retry-After"));
+          setCooldownEmail(requestedEmail.toLowerCase());
           setResendSeconds(Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter) : 60);
         }
         throw new Error(data.error || "We couldn’t request your sign-in email. Please try again.");
       }
       setResent(sent);
-      setSentEmail(email.trim());
+      setSentEmail(requestedEmail);
       setSent(true);
+      setCooldownEmail(requestedEmail.toLowerCase());
       setResendSeconds(30);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "We couldn’t request your sign-in email. Please try again shortly.");
@@ -96,10 +102,14 @@ function SignIn() {
     }
   }
 
+  function updateEmail(value: string) {
+    if (value.trim().toLowerCase() !== normalizedEmail) setError("");
+    setEmail(value);
+  }
+
   function changeEmail() {
     setSent(false);
     setResent(false);
-    setResendSeconds(0);
     setError("");
     requestAnimationFrame(() => emailRef.current?.focus());
   }
@@ -143,8 +153,8 @@ function SignIn() {
         <h3>No email yet?</h3>
         <p>Give it a minute, then check Spam, Junk, and Promotions. Check the email address above for a typo.</p>
         <div className="family-sign-in-actions">
-          <button type="button" className="btn-quiet" onClick={() => void sendLink()} disabled={busy || resendSeconds > 0}>
-            {busy ? "Requesting…" : resendSeconds > 0 ? `Send another link in ${resendSeconds}s` : "Send another sign-in link"}
+          <button type="button" className="btn-quiet" onClick={() => void sendLink()} disabled={busy || activeResendSeconds > 0}>
+            {busy ? "Requesting…" : activeResendSeconds > 0 ? `Send another link in ${activeResendSeconds}s` : "Send another sign-in link"}
           </button>
           <button type="button" className="family-sign-in-text-button" onClick={changeEmail} disabled={busy}>Change email address</button>
         </div>
@@ -166,10 +176,10 @@ function SignIn() {
           <li><strong>Enter your own email address.</strong>
             <form onSubmit={sendLink} aria-busy={busy}>
               <label htmlFor="family-email">Your email address</label>
-              <input ref={emailRef} id="family-email" name="email" type="email" autoComplete="email" inputMode="email" autoCapitalize="none" spellCheck={false} value={email} onChange={(event) => setEmail(event.target.value)} required maxLength={254} disabled={busy} aria-describedby="family-email-help" />
-              <button type="submit" className="btn-ember" disabled={busy || !email.trim() || !status.emailConfigured || resendSeconds > 0}>
+              <input ref={emailRef} id="family-email" name="email" type="email" autoComplete="email" inputMode="email" autoCapitalize="none" spellCheck={false} value={email} onChange={(event) => updateEmail(event.target.value)} required maxLength={254} disabled={busy} aria-describedby="family-email-help" />
+              <button type="submit" className="btn-ember" disabled={busy || !email.trim() || !status.emailConfigured || activeResendSeconds > 0}>
                 {busy ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <Mail size={18} aria-hidden="true" />}
-                {busy ? "Requesting your email…" : resendSeconds > 0 ? `Try again in ${resendSeconds}s` : "Send sign-in link"}
+                {busy ? "Requesting your email…" : activeResendSeconds > 0 ? `Try again in ${activeResendSeconds}s` : "Send sign-in link"}
               </button>
               <p id="family-email-help" className="family-sign-in-small">{status.emailConfigured
                 ? "Use the email you have in the family directory."

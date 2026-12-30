@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
-const { buildFamilyAccessSnapshot, compareFamilyAccessSnapshots, captureFamilyAccessSnapshot, readCookiePolicy, writePrivateSnapshot } = require("../../scripts/family-access-continuity.cjs");
+const { buildFamilyAccessSnapshot, compareFamilyAccessSnapshots, captureFamilyAccessSnapshot, readCookiePolicy, writePrivateSnapshot, parseContinuityArgs } = require("../../scripts/family-access-continuity.cjs");
 const now = new Date("2030-01-01T12:00:00Z");
 const env = { AUTH_SECRET: "synthetic-persistent-auth-key", FAMILY_EMAIL_SIGN_IN_ENABLED: "true", APP_URL: "https://breadloafhill.com",
   GMAIL_SEND_CLIENT_ID: "synthetic-client", GMAIL_SEND_CLIENT_SECRET: "synthetic-client-secret", GMAIL_SEND_REFRESH_TOKEN: "synthetic-refresh", GMAIL_SEND_DAILY_BUDGET: "100" };
@@ -51,6 +51,18 @@ test("changing or losing the runtime AUTH_SECRET fails continuity", () => {
   }
 });
 
+test("readiness requires an explicit canonical APP_URL for proxied production cookies", () => {
+  const before = snapshot();
+  for (const origin of [undefined, "", "http://breadloafhill.com", "https://www.breadloafhill.com", "https://other.example.test", "https://breadloafhill.com/path", "https://breadloafhill.com?ignored=1"]) {
+    const after = snapshot({ env: { ...env, APP_URL: origin } });
+    const result = compareFamilyAccessSnapshots(before, after);
+    assert.equal(after.configuration.origin, null);
+    assert.equal(result.counts.configurationNotReady, 1);
+    assert.equal(result.ok, false);
+  }
+  assert.equal(compareFamilyAccessSnapshots(before, snapshot({ env: { ...env, APP_URL: "https://breadloafhill.com/" } })).ok, true);
+});
+
 test("approval removal, eligibility changes, email changes, and role changes fail the release gate", () => {
   const before = snapshot();
   for (const change of [{ accessApproved: false }, { canClaim: false }, { isMinor: true }, { deceased: true }]) {
@@ -74,6 +86,48 @@ test("revoking, deleting, reassigning, or shortening an active device session fa
   const another = { ...member, id: "other-member" };
   const ownerChange = compareFamilyAccessSnapshots(before, snapshot({ members: [member, another], sessions: [{ ...session, memberId: another.id }] }));
   assert.equal(ownerChange.counts.sessionOwnerChanged, 1);
+});
+
+test("session email comparisons match runtime exact stored verifiers rather than repairing them", () => {
+  const before = snapshot();
+  for (const verifiedEmail of ["Fixture@example.test", "fixture@example.test ", " fixture@example.test"]) {
+    const after = snapshot({ sessions: [{ ...session, verifiedEmail }] });
+    const result = compareFamilyAccessSnapshots(before, after);
+    assert.equal(after.sessions.length, 0);
+    assert.equal(result.counts.sessionLost, 1);
+    assert.equal(result.ok, false);
+  }
+  // The runtime normalizes the directory address, not session.verifiedEmail.
+  assert.equal(compareFamilyAccessSnapshots(before, snapshot({ members: [{ ...member, email: "Fixture@Example.test" }] })).ok, true);
+});
+
+test("working remembered cookies do not mask whitespace-broken fresh-link recovery", () => {
+  const before = snapshot();
+  for (const email of [" fixture@example.test", "fixture@example.test ", " Fixture@Example.test "]) {
+    const after = snapshot({ members: [{ ...member, email }] });
+    const result = compareFamilyAccessSnapshots(before, after);
+    assert.equal(after.members.length, 1, "The approved profile still exists");
+    assert.equal(after.sessions.length, 1, "Runtime remembered access accepts its normalized member address");
+    assert.equal(result.counts.approvedMemberLost, 0);
+    assert.equal(result.counts.sessionLost, 0);
+    assert.equal(result.counts.untrimmedApprovedAddress, 1, "Fresh-link DB lookup cannot match the padded stored email");
+    assert.equal(result.counts.configurationNotReady, 1);
+    assert.equal(result.ok, false);
+  }
+});
+
+test("older v1 baselines remain compatible with the recovery readiness aggregate", () => {
+  const oldBaseline = snapshot();
+  delete oldBaseline.recoveryReadiness;
+  assert.equal(compareFamilyAccessSnapshots(oldBaseline, snapshot()).ok, true);
+});
+
+test("duplicate approved address hashes fail readiness even when enrollment is additive", () => {
+  const duplicate = { ...member, id: "duplicate-address-member", email: " Fixture@Example.test " };
+  const result = compareFamilyAccessSnapshots(snapshot(), snapshot({ members: [member, duplicate] }));
+  assert.equal(result.counts.duplicateApprovedAddress, 1);
+  assert.equal(result.counts.approvedMemberLost, 0);
+  assert.equal(result.ok, false);
 });
 
 test("natural device expiry is distinguished from an upgrade revocation", () => {
@@ -128,4 +182,23 @@ test("private baseline files cannot overwrite an earlier baseline or enter the r
     assert.equal(path.dirname(path.resolve(directory)), path.resolve(tmpdir()));
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("continuity arguments support explicit private outputs and equals-form paths", () => {
+  const filename = path.join(tmpdir(), "private baseline=release.json");
+  assert.deepEqual(parseContinuityArgs(["snapshot", "--output", filename]), { mode: "snapshot", output: filename, baseline: undefined, json: false });
+  assert.deepEqual(parseContinuityArgs(["snapshot", `--output=${filename}`]), { mode: "snapshot", output: filename, baseline: undefined, json: false });
+  assert.deepEqual(parseContinuityArgs(["verify", `--baseline=${filename}`]), { mode: "verify", output: undefined, baseline: filename, json: false });
+  assert.deepEqual(parseContinuityArgs(["snapshot", "--json"]), { mode: "snapshot", output: undefined, baseline: undefined, json: true });
+  assert.deepEqual(parseContinuityArgs(["snapshot"]), { mode: "snapshot", output: undefined, baseline: undefined, json: false });
+});
+
+test("malformed continuity commands cannot silently skip saving a baseline", () => {
+  const invalid = [[], ["unknown"], ["snapshot", "--out", "/tmp/baseline.json"], ["snapshot", "extra"], ["snapshot", "--output"],
+    ["snapshot", "--output="], ["snapshot", "--output", "   "], ["snapshot", "--output", "-x"], ["snapshot", "--output", "--json"], ["snapshot", "--output=a", "--output", "b"],
+    ["snapshot", "--json", "--json"], ["snapshot", "--json=true"], ["snapshot", "--output=a", "--json"],
+    ["snapshot", "--baseline=a"], ["verify"], ["verify", "--baseline"], ["verify", "--baseline", "-x"], ["verify", "--baseline", "   "], ["verify", "--baseline=a", "extra"],
+    ["verify", "--baseline=a", "--baseline=b"], ["verify", "--baseline=a", "--json"], ["verify", "--output=a"],
+  ];
+  for (const args of invalid) assert.throws(() => parseContinuityArgs(args), { name: "Error" });
 });
