@@ -14,6 +14,7 @@
 
 import { prisma } from "../src/lib/prisma";
 import { deriveBranches, type FamilyGraph } from "../src/lib/family-tree";
+import { familyRosterSeedData } from "../src/lib/family-roster-seed-data";
 import {
   matchFamilyRoster,
   type FamilyRosterCandidate,
@@ -357,26 +358,11 @@ async function main() {
   const idByKey = new Map<string, string>();
 
   for (const person of ROSTER) {
-    const data = {
-      name: person.name,
-      displayName: person.displayName,
-      surname: person.surname ?? null,
-      maidenName: person.maidenName ?? null,
-      // Only branch roots carry a hand-set branch; everyone else is derived below.
-      branch: person.isBranchRoot ? person.branch ?? null : undefined,
-      isBranchRoot: Boolean(person.isBranchRoot),
-      sortOrder: person.sortOrder ?? 0,
-      isMinor: Boolean(person.isMinor),
-      canClaim: person.canClaim ?? true,
-      deceased: Boolean(person.deceased),
-      isFounder: Boolean(person.isFounder),
-      isCurator: Boolean(person.isCurator),
-      needsReview: person.needsReview ?? null,
-    };
-
     const existingId = matchedId.get(person.key);
+    const data = familyRosterSeedData(person, Boolean(existingId));
     if (existingId) {
-      // Contact details, notes, and board roles already on the row are left alone.
+      // Contact details and access/eligibility decisions already on the row stay
+      // untouched. Roster defaults apply only to a genuinely new profile.
       const updated = await prisma.familyMember.update({
         where: { id: existingId },
         data,

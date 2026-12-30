@@ -36,6 +36,68 @@ cannot change their own sign-in email or remove their own caretaker access throu
 the page. Another caretaker, or an authorized operator using the provisioning
 script, handles recovery. Face taps and typed names provide attribution only.
 
+## Routine upgrades must preserve family access
+
+Access continuity is a release requirement. A routine application or dependency
+upgrade must preserve approved relatives' profile IDs, individual sign-in emails,
+caretaker and board roles, and unexpired remembered-device sessions. Seed and
+migration code must preserve those live records. New enrollments and ordinary
+session renewal may be additive; natural expiry remains distinct from revocation.
+
+Keep the deployed `AUTH_SECRET` stable and explicitly configured. Existing device
+verifiers depend on it, so changing the secret can sign everyone out even when
+their session rows still appear active. Preserve the canonical HTTPS `APP_URL`,
+the `www` redirect, and the cookie contracts: `breadloaf_session` with the `v3.`
+prefix, `breadloaf_identity`, the 365-day renewable lifetime, and production
+`.breadloafhill.com` scope with path `/`, HttpOnly, Secure, and SameSite=Lax.
+Retain the host-only cookie cleanup needed to replace older proxied cookies.
+An authentication migration, key rotation, email or role change, or deliberate
+device revocation needs its own reviewed access plan and recovery checks.
+
+Use `scripts/family-access-continuity.cjs` as the read-only pre/post release gate.
+Run it against the intended database with the configuration and source revision
+being checked. It reads `DATABASE_URL` and the other settings from the process
+environment; it does not load `.env` itself. Load credentials through the existing
+protected operator environment, without printing or placing them in arguments.
+The commands read family access metadata and never approve people, revoke devices,
+issue links, or send mail.
+
+Choose unique release-specific filenames in an operator-protected directory
+outside the checkout. Preserve these private files across container replacement:
+
+```powershell
+$accessBefore = Join-Path $env:USERPROFILE '.breadloaf-private\access-before-RELEASE.json'
+$accessAfter = Join-Path $env:USERPROFILE '.breadloaf-private\access-after-RELEASE.json'
+
+# Before the upgrade, using the existing deployment's configuration and source.
+node scripts/family-access-continuity.cjs snapshot --output "$accessBefore"
+
+# After the upgrade, using the new deployment's configuration and source.
+node scripts/family-access-continuity.cjs snapshot --output "$accessAfter"
+node scripts/family-access-continuity.cjs verify --baseline "$accessBefore"
+```
+
+The gate compares the secret fingerprint, origin and cookie/source contracts,
+recovery configuration, approved identities and address hashes, roles, and active
+verified sessions. It accepts added enrollments, session renewal, and sessions
+that expired naturally between checks. Lost approval, changed addresses or roles,
+missing or shortened sessions, and configuration changes fail verification with
+a nonzero exit status. Resolve a routine-upgrade regression before continuing
+the rollout. Review intentional access changes separately and retain their
+before/after evidence; replacing the baseline is not an approval mechanism.
+
+Snapshots omit plaintext names and emails, credentials, links, and session tokens
+or verifiers, but their comparison fingerprints and record IDs remain private.
+Keep snapshot files and `snapshot --json` output out of source control and public
+CI logs. Existing baseline files are never overwritten by the script.
+
+The gate always reports `mailDeliveryVerified: false`. Configuration readiness
+does not prove Gmail delivery or browser access. Keep an existing authorized
+remembered device through the release and verify direct navigation. When a real
+family recovery test is authorized, verify the requested person's email receipt,
+same-device confirmation, remembered navigation, and expected permissions using
+the deployed site. Use synthetic profiles and mocked mail for automated checks.
+
 ## Activation sequence
 
 1. Preserve an encrypted PostgreSQL and original-file snapshot before deployment.
@@ -116,10 +178,21 @@ delivery and disposable profiles/visits/documents. Production providers are disa
 in these tests. The local Bucky task was repaired and restarted using its existing
 credentials and policies.
 
-The updated production dependency audit has no critical or high findings. Three
-moderate package flags remain in Mammoth's unused CLI dependency chain; no patch
-is published. Build-tool advisories are separate from exposed request handlers.
-Do not force incompatible major upgrades merely to erase an audit count.
+CI includes a production-mode PostgreSQL integration check that carries the actual
+remembered cookie into a fresh application process, verifies access and board
+attribution with the same secret, and confirms that explicit revocation and a
+changed secret reject the old cookie. The loopback browser check
+`scripts/verify-family-signin-ui.ts` mocks every auth/mail endpoint and exercises
+the sign-in, confirmation, expired-link, request-access, and recovery paths. Its
+mocked delivery is UI evidence, not a real Gmail delivery test.
+
+On December 30, 2026, the tested dependency lockfile passed a clean `npm ci` and
+reported zero known advisories in both full `npm audit` and
+`npm audit --omit=dev` checks. CI runs `npm audit --audit-level=high` to fail on
+high or critical dependency findings. These results describe the advisory data
+available at the check time; they do not establish that every application path
+is secure. Apply supported patches and review dependency reachability, keeping
+major upgrades and access-contract migrations separately planned.
 
 Deployment, actual Gmail delivery, Google Calendar integration, and independent
 backup activation must each be verified separately from local code completion.
