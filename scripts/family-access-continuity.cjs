@@ -68,6 +68,11 @@ function buildFamilyAccessSnapshot({ env, cookiePolicy, members, sessions, now =
   return {
     version: 1, capturedAt,
     configuration: configurationSnapshot(env, cookiePolicy),
+    // Remembered access trims the member address, but issuing a fresh link uses
+    // a case-insensitive database lookup that does not trim the stored value.
+    // Preserve valid cookie/session evidence while separately rejecting broken
+    // recovery addresses. This optional aggregate keeps older v1 baselines valid.
+    recoveryReadiness: { untrimmedApprovedAddresses: approved.filter(member => member.email !== member.email.trim()).length },
     members: approved.map(member => ({
       id: member.id,
       identityHash: hash({ name: member.name, displayName: member.displayName, surname: member.surname, maidenName: member.maidenName,
@@ -112,18 +117,21 @@ function validateSnapshot(snapshot) {
       snapshot.sessions.some(session => !session.id || !session.memberId || !Number.isFinite(Date.parse(session.expiresAt)))) {
     throw new Error("Invalid continuity snapshot");
   }
+  if (snapshot.recoveryReadiness !== undefined && (!Number.isInteger(snapshot.recoveryReadiness?.untrimmedApprovedAddresses) ||
+      snapshot.recoveryReadiness.untrimmedApprovedAddresses < 0)) throw new Error("Invalid continuity snapshot");
 }
 
 function compareFamilyAccessSnapshots(before, after) {
   validateSnapshot(before); validateSnapshot(after);
   if (Date.parse(after.capturedAt) < Date.parse(before.capturedAt)) throw new Error("Snapshots are out of order");
-  const counts = { keyChanged: 0, configurationNotReady: 0, originChanged: 0, cookiePolicyChanged: 0, recoveryModeChanged: 0,
+  const counts = { keyChanged: 0, configurationNotReady: 0, untrimmedApprovedAddress: 0, originChanged: 0, cookiePolicyChanged: 0, recoveryModeChanged: 0,
     approvedMemberLost: 0, duplicateApprovedAddress: 0, identityChanged: 0, addressChanged: 0, roleChanged: 0,
     sessionLost: 0, sessionOwnerChanged: 0, sessionLifetimeShortened: 0 };
   const previousConfig = before.configuration, nextConfig = after.configuration;
+  counts.untrimmedApprovedAddress = after.recoveryReadiness?.untrimmedApprovedAddresses ?? 0;
   if (!previousConfig.keyFingerprint || previousConfig.keyFingerprint !== nextConfig.keyFingerprint) counts.keyChanged++;
   if (!nextConfig.explicitSecret || !nextConfig.origin || !nextConfig.recovery.emailEnabled || !nextConfig.recovery.mailConfigured ||
-      nextConfig.recovery.testTransport || !after.members.some(member => member.roles.isCurator)) counts.configurationNotReady++;
+      nextConfig.recovery.testTransport || counts.untrimmedApprovedAddress > 0 || !after.members.some(member => member.roles.isCurator)) counts.configurationNotReady++;
   if (previousConfig.origin !== nextConfig.origin) counts.originChanged++;
   if (JSON.stringify(previousConfig.cookiePolicy) !== JSON.stringify(nextConfig.cookiePolicy)) counts.cookiePolicyChanged++;
   if (previousConfig.recovery.emailEnabled !== nextConfig.recovery.emailEnabled || previousConfig.recovery.pinAvailable !== nextConfig.recovery.pinAvailable) counts.recoveryModeChanged++;

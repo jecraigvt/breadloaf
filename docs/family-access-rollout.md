@@ -91,6 +91,10 @@ origin must not hide missing configuration needed for proxied cookie scope.
 Verified sessions use the same exact stored-email comparison as runtime access,
 and duplicate approved address hashes fail verification as an additional check
 alongside PostgreSQL's approved-address unique index.
+Recovery readiness also rejects surrounding whitespace in stored approved email
+addresses: fresh-link database lookup cannot match those values, even when a
+remembered device still works. An optional aggregate preserves compatibility
+with existing version-1 baselines without exposing the addresses.
 
 The CLI accepts both `--output PATH` and `--output=PATH` (and the equivalent
 `--baseline` forms). Unknown or repeated options, extra positional arguments,

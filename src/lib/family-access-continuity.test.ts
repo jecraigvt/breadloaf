@@ -98,7 +98,28 @@ test("session email comparisons match runtime exact stored verifiers rather than
     assert.equal(result.ok, false);
   }
   // The runtime normalizes the directory address, not session.verifiedEmail.
-  assert.equal(compareFamilyAccessSnapshots(before, snapshot({ members: [{ ...member, email: " Fixture@Example.test " }] })).ok, true);
+  assert.equal(compareFamilyAccessSnapshots(before, snapshot({ members: [{ ...member, email: "Fixture@Example.test" }] })).ok, true);
+});
+
+test("working remembered cookies do not mask whitespace-broken fresh-link recovery", () => {
+  const before = snapshot();
+  for (const email of [" fixture@example.test", "fixture@example.test ", " Fixture@Example.test "]) {
+    const after = snapshot({ members: [{ ...member, email }] });
+    const result = compareFamilyAccessSnapshots(before, after);
+    assert.equal(after.members.length, 1, "The approved profile still exists");
+    assert.equal(after.sessions.length, 1, "Runtime remembered access accepts its normalized member address");
+    assert.equal(result.counts.approvedMemberLost, 0);
+    assert.equal(result.counts.sessionLost, 0);
+    assert.equal(result.counts.untrimmedApprovedAddress, 1, "Fresh-link DB lookup cannot match the padded stored email");
+    assert.equal(result.counts.configurationNotReady, 1);
+    assert.equal(result.ok, false);
+  }
+});
+
+test("older v1 baselines remain compatible with the recovery readiness aggregate", () => {
+  const oldBaseline = snapshot();
+  delete oldBaseline.recoveryReadiness;
+  assert.equal(compareFamilyAccessSnapshots(oldBaseline, snapshot()).ok, true);
 });
 
 test("duplicate approved address hashes fail readiness even when enrollment is additive", () => {
