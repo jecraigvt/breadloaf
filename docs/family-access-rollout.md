@@ -86,6 +86,18 @@ a nonzero exit status. Resolve a routine-upgrade regression before continuing
 the rollout. Review intentional access changes separately and retain their
 before/after evidence; replacing the baseline is not an approval mechanism.
 
+Readiness requires an explicit `APP_URL=https://breadloafhill.com`; a default
+origin must not hide missing configuration needed for proxied cookie scope.
+Verified sessions use the same exact stored-email comparison as runtime access,
+and duplicate approved address hashes fail verification as an additional check
+alongside PostgreSQL's approved-address unique index.
+
+The CLI accepts both `--output PATH` and `--output=PATH` (and the equivalent
+`--baseline` forms). Unknown or repeated options, extra positional arguments,
+missing values, and incompatible options fail before any database query.
+`snapshot` without options reports counts only and creates no baseline; use an
+explicit `--output` private path or `--json` when capturing release evidence.
+
 Snapshots omit plaintext names and emails, credentials, links, and session tokens
 or verifiers, but their comparison fingerprints and record IDs remain private.
 Keep snapshot files and `snapshot --json` output out of source control and public

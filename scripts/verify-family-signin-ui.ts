@@ -13,7 +13,7 @@ if (base.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(b
 const origin = base.origin;
 const options = { authenticated: false, emailEnabled: true, emailConfigured: true, pinAvailable: false };
 
-async function mockAuth(context: BrowserContext, state: { statusFailures?: number; deliveryFailures?: number; expired?: boolean; pinOnly?: boolean }) {
+async function mockAuth(context: BrowserContext, state: { statusFailures?: number; deliveryFailures?: number; rateLimitSeconds?: number; expired?: boolean; pinOnly?: boolean }) {
   const calls = { links: [] as unknown[], redemptions: [] as unknown[], requests: [] as unknown[], pins: [] as unknown[] };
   await context.route("**/*", async (route) => {
     const request = route.request();
@@ -31,6 +31,12 @@ async function mockAuth(context: BrowserContext, state: { statusFailures?: numbe
     }
     if (url.pathname === "/api/auth/link") {
       calls.links.push(request.postDataJSON());
+      if (state.rateLimitSeconds) {
+        const retryAfter = state.rateLimitSeconds;
+        delete state.rateLimitSeconds;
+        return route.fulfill({ status: 429, headers: { "Retry-After": String(retryAfter) },
+          json: { error: "Please wait a few minutes before requesting another sign-in link for this email." } });
+      }
       if (state.deliveryFailures) {
         state.deliveryFailures--;
         return route.fulfill({ status: 503, json: { error: "We could not send your sign-in email. Please try again shortly." } });
@@ -71,6 +77,35 @@ async function main() {
   const screenshots = await mkdtemp(path.join(os.tmpdir(), "breadloaf-signin-ui-"));
   const browser = await chromium.launch();
   try {
+    const rateLimitContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const rateLimitCalls = await mockAuth(rateLimitContext, { rateLimitSeconds: 900 });
+    const rateLimitPage = await rateLimitContext.newPage();
+    await rateLimitPage.goto(`${origin}/login`, { waitUntil: "networkidle" });
+    const limitedEmail = rateLimitPage.getByLabel("Your email address", { exact: true });
+    const limitedSubmit = rateLimitPage.locator("form").first().getByRole("button");
+    await limitedEmail.fill("first@example.invalid");
+    await limitedSubmit.click();
+    await rateLimitPage.getByRole("button", { name: /Try again in \d+s/ }).waitFor();
+    assert.equal(await limitedSubmit.isDisabled(), true, "Retry-After applies to the submitted address");
+    await limitedEmail.fill("  FIRST@EXAMPLE.INVALID  ");
+    await limitedEmail.press("Enter");
+    assert.equal(await limitedSubmit.isDisabled(), true, "Case and surrounding whitespace cannot clear the same-address cooldown");
+    assert.ok(await rateLimitPage.getByRole("alert").filter({ hasText: "Please wait a few minutes" }).isVisible());
+    assert.equal(rateLimitCalls.links.length, 1, "A same-address edit cannot trigger another request during cooldown");
+    await limitedEmail.fill("first@example.invalid");
+    assert.equal(await limitedSubmit.isDisabled(), true, "Restoring the normalized address keeps its cooldown");
+    await limitedEmail.fill("corrected@example.invalid");
+    assert.equal(await limitedSubmit.isEnabled(), true, "A corrected or different address must not inherit the previous address's 15-minute cooldown");
+    assert.equal(await rateLimitPage.getByRole("alert").filter({ hasText: "Please wait a few minutes" }).count(), 0, "An old address-specific warning must clear with a different address");
+    await limitedSubmit.click();
+    await rateLimitPage.getByRole("heading", { name: "Now check your email" }).waitFor();
+    assert.deepEqual(rateLimitCalls.links, [
+      { email: "first@example.invalid", from: "/" },
+      { email: "corrected@example.invalid", from: "/" },
+    ]);
+    await assertFits(rateLimitPage);
+    await rateLimitContext.close();
+
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const state = { statusFailures: 1, deliveryFailures: 1 };
     const calls = await mockAuth(context, state);
@@ -104,6 +139,8 @@ async function main() {
     await page.getByRole("button", { name: "Change email address", exact: true }).click();
     await page.getByLabel("Your email address", { exact: true }).waitFor();
     assert.equal(await page.getByLabel("Your email address", { exact: true }).inputValue(), "relative@example.invalid");
+    assert.equal(await page.getByRole("button", { name: /Try again in \d+s/ }).isDisabled(), true, "Change email does not remove the cooldown while its address is unchanged");
+    await page.getByLabel("Your email address", { exact: true }).fill("another-relative@example.invalid");
     assert.equal(await page.getByRole("button", { name: "Send sign-in link", exact: true }).isEnabled(), true);
     await page.getByRole("link", { name: "Request family access", exact: true }).last().click();
     await page.getByLabel("Your full name").fill("Synthetic Relative");
@@ -154,7 +191,7 @@ async function main() {
     await pinPage.waitForURL(`${origin}/calendar`);
     assert.equal(pinCalls.pins.length, 1);
     await pinContext.close();
-    console.log(JSON.stringify({ result: "PASS", checks: "validation, load retry, failed delivery, generic confirmation, change email, access request, explicit redemption, expired link, blocked-storage redirects, mobile/desktop layout", screenshots }));
+    console.log(JSON.stringify({ result: "PASS", checks: "address-scoped429 cooldown, normalization, validation, load retry, failed delivery, generic confirmation, change email, access request, explicit redemption, expired link, blocked-storage redirects, mobile/desktop layout", screenshots }));
   } finally {
     await browser.close();
   }

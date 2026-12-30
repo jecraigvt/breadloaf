@@ -16,8 +16,11 @@ function configurationSnapshot(env, cookiePolicy) {
   const explicitSecret = typeof env.AUTH_SECRET === "string" && Boolean(env.AUTH_SECRET.trim());
   let origin = null;
   try {
-    const url = new URL(env.APP_URL || "https://breadloafhill.com");
-    if (url.protocol === "https:" && !url.username && !url.password) origin = url.origin;
+    // An omitted APP_URL can look canonical to link generation while proxied
+    // cookie issuance loses its trusted production-domain fallback.
+    const url = new URL(env.APP_URL);
+    if (url.origin === "https://breadloafhill.com" && !url.username && !url.password &&
+        url.pathname === "/" && !url.search && !url.hash) origin = url.origin;
   } catch { /* An invalid origin is a failed readiness check, not a secret log. */ }
   const credentials = [env.GMAIL_SEND_CLIENT_ID, env.GMAIL_SEND_CLIENT_SECRET, env.GMAIL_SEND_REFRESH_TOKEN].map(value => value?.trim());
   const dailyBudget = Number(env.GMAIL_SEND_DAILY_BUDGET || 100);
@@ -75,7 +78,7 @@ function buildFamilyAccessSnapshot({ env, cookiePolicy, members, sessions, now =
     sessions: sessions.filter(session => {
       const member = byId.get(session.memberId);
       return member && session.verifiedAt && !session.revokedAt && new Date(session.expiresAt) > new Date(now) &&
-        normalizeEmail(session.verifiedEmail) === normalizeEmail(member.email);
+        session.verifiedEmail === normalizeEmail(member.email);
     }).map(session => ({ id: session.id, memberId: session.memberId, expiresAt: new Date(session.expiresAt).toISOString() }))
       .sort((a, b) => a.id.localeCompare(b.id)),
   };
@@ -115,7 +118,7 @@ function compareFamilyAccessSnapshots(before, after) {
   validateSnapshot(before); validateSnapshot(after);
   if (Date.parse(after.capturedAt) < Date.parse(before.capturedAt)) throw new Error("Snapshots are out of order");
   const counts = { keyChanged: 0, configurationNotReady: 0, originChanged: 0, cookiePolicyChanged: 0, recoveryModeChanged: 0,
-    approvedMemberLost: 0, identityChanged: 0, addressChanged: 0, roleChanged: 0,
+    approvedMemberLost: 0, duplicateApprovedAddress: 0, identityChanged: 0, addressChanged: 0, roleChanged: 0,
     sessionLost: 0, sessionOwnerChanged: 0, sessionLifetimeShortened: 0 };
   const previousConfig = before.configuration, nextConfig = after.configuration;
   if (!previousConfig.keyFingerprint || previousConfig.keyFingerprint !== nextConfig.keyFingerprint) counts.keyChanged++;
@@ -124,6 +127,9 @@ function compareFamilyAccessSnapshots(before, after) {
   if (previousConfig.origin !== nextConfig.origin) counts.originChanged++;
   if (JSON.stringify(previousConfig.cookiePolicy) !== JSON.stringify(nextConfig.cookiePolicy)) counts.cookiePolicyChanged++;
   if (previousConfig.recovery.emailEnabled !== nextConfig.recovery.emailEnabled || previousConfig.recovery.pinAvailable !== nextConfig.recovery.pinAvailable) counts.recoveryModeChanged++;
+  // The database's partial unique index is authoritative. Also fail readiness
+  // if a captured/restored directory ever contains duplicate approved addresses.
+  counts.duplicateApprovedAddress = after.members.length - new Set(after.members.map(member => member.addressHash)).size;
   const nextMembers = new Map(after.members.map(member => [member.id, member]));
   for (const previous of before.members) {
     const next = nextMembers.get(previous.id);
@@ -166,26 +172,55 @@ async function writePrivateSnapshot(filename, snapshot, rootDirectory = path.res
   await fs.chmod(resolved, 0o600).catch(() => undefined); // Best effort on Windows.
 }
 
+class ContinuityArgumentError extends Error {}
+
+function parseContinuityArgs(args) {
+  if (!Array.isArray(args) || args.some(value => typeof value !== "string") || !["snapshot", "verify"].includes(args[0])) {
+    throw new ContinuityArgumentError("Choose snapshot or verify as the continuity command.");
+  }
+  const result = { mode: args[0], output: undefined, baseline: undefined, json: false };
+  const seen = new Set();
+  for (let index = 1; index < args.length; index++) {
+    const argument = args[index], equals = argument.indexOf("=");
+    const flag = equals < 0 ? argument : argument.slice(0, equals);
+    if (!["--output", "--baseline", "--json"].includes(flag)) throw new ContinuityArgumentError("Unknown continuity option or extra positional argument.");
+    if (seen.has(flag)) throw new ContinuityArgumentError("Continuity options must not be repeated.");
+    seen.add(flag);
+    if ((flag === "--baseline" && result.mode !== "verify") || (flag !== "--baseline" && result.mode !== "snapshot")) {
+      throw new ContinuityArgumentError("That option is not valid for this continuity command.");
+    }
+    if (flag === "--json") {
+      if (equals >= 0) throw new ContinuityArgumentError("Use --json without a value.");
+      result.json = true;
+      continue;
+    }
+    const value = equals >= 0 ? argument.slice(equals + 1) : args[++index];
+    if (!value || !value.trim() || value.startsWith("-") || value.includes("\0")) throw new ContinuityArgumentError("A nonempty path is required after the continuity option.");
+    if (flag === "--output") result.output = value;
+    else result.baseline = value;
+  }
+  if (result.mode === "verify" && !result.baseline) throw new ContinuityArgumentError("Verification requires --baseline with its private snapshot path.");
+  if (result.output && result.json) throw new ContinuityArgumentError("Choose either --output or --json for a snapshot.");
+  return result;
+}
+
 async function main(args = process.argv.slice(2)) {
-  const mode = args[0];
-  const option = name => { const index = args.indexOf(name); return index < 0 ? undefined : args[index + 1]; };
-  if (!["snapshot", "verify"].includes(mode) || (mode === "verify" && (!option("--baseline") || args.includes("--json"))) ||
-      (args.includes("--output") && (!option("--output") || mode !== "snapshot")) ||
-      (args.includes("--json") && args.includes("--output"))) throw new Error("Invalid continuity arguments");
+  // Reject malformed invocations before loading credentials or querying data.
+  const options = parseContinuityArgs(args);
   const rootDirectory = path.resolve(__dirname, "..");
   const { PrismaClient } = require(path.join(rootDirectory, "node_modules/@prisma/client"));
   const db = new PrismaClient();
   try {
     const current = await captureFamilyAccessSnapshot({ db, rootDirectory });
-    if (mode === "snapshot") {
-      if (args.includes("--json")) console.log(JSON.stringify(current));
+    if (options.mode === "snapshot") {
+      if (options.json) console.log(JSON.stringify(current));
       else {
-        if (option("--output")) await writePrivateSnapshot(option("--output"), current, rootDirectory);
+        if (options.output) await writePrivateSnapshot(options.output, current, rootDirectory);
         console.log(JSON.stringify({ status: "snapshot", approvedMembers: current.members.length, verifiedSessions: current.sessions.length,
-          privateBaselineSaved: Boolean(option("--output")), mailDeliveryVerified: false }));
+          privateBaselineSaved: Boolean(options.output), mailDeliveryVerified: false }));
       }
     } else {
-      const before = JSON.parse(await fs.readFile(option("--baseline"), "utf8"));
+      const before = JSON.parse(await fs.readFile(options.baseline, "utf8"));
       const result = compareFamilyAccessSnapshots(before, current);
       console.log(JSON.stringify({ status: result.ok ? "pass" : "fail", ...result.counts, ...result.totals, mailDeliveryVerified: false }));
       if (!result.ok) process.exitCode = 1;
@@ -194,8 +229,8 @@ async function main(args = process.argv.slice(2)) {
 }
 
 module.exports = { configurationSnapshot, readCookiePolicy, buildFamilyAccessSnapshot, captureFamilyAccessSnapshot,
-  compareFamilyAccessSnapshots, writePrivateSnapshot, main };
-if (require.main === module) main().catch(() => {
-  console.error("Family access continuity check could not complete; inspect private configuration and baseline locally.");
+  compareFamilyAccessSnapshots, writePrivateSnapshot, parseContinuityArgs, main };
+if (require.main === module) main().catch(error => {
+  console.error(error instanceof ContinuityArgumentError ? error.message : "Family access continuity check could not complete; inspect private configuration and baseline locally.");
   process.exitCode = 1;
 });
