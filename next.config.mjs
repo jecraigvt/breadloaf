@@ -1,5 +1,10 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  experimental: {
+    // Match STORED_FILE_SIZE_LIMIT (100 MB) plus multipart/form-data overhead so
+    // Next.js middleware does not truncate large audio/document uploads at 10 MB.
+    middlewareClientMaxBodySize: "105mb",
+  },
   // unzipper lazily loads its optional S3 SDK; the installed Node package is
   // used by ExcelJS without bundling that unused optional adapter.
   serverExternalPackages: ["pdfjs-dist", "@napi-rs/canvas", "@prisma/client", "sharp", "unzipper", "ring-client-api", "@eneris/push-receiver", "werift", "undici"],

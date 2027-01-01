@@ -36,3 +36,16 @@ test("PowerPoint is refused because no extraction path exists", () => {
     null
   );
 });
+
+test("phone audio recordings resolve as audio across common MIME aliases", () => {
+  assert.equal(resolveSupportedFileType("", "Board Meeting.m4a"), "audio/mp4");
+  assert.equal(resolveSupportedFileType("application/octet-stream", "Board Meeting.m4a"), "audio/mp4");
+  assert.equal(resolveSupportedFileType("video/mp4", "Board Meeting.m4a"), "audio/mp4");
+  assert.equal(resolveSupportedFileType("audio/mp4a-latm", "Board Meeting.m4a"), "audio/mp4");
+  assert.equal(resolveSupportedFileType("audio/x-aac", "meeting.aac"), "audio/x-aac");
+  assert.equal(resolveSupportedFileType("audio/vnd.dlna.adts", "meeting.aac"), "audio/aac");
+  assert.equal(resolveSupportedFileType("", "meeting.flac"), "audio/flac");
+  assert.equal(resolveSupportedFileType("", "meeting.opus"), "audio/opus");
+  assert.equal(resolveSupportedFileType("audio/webm;codecs=opus", "memo.webm"), "audio/webm");
+  assert.equal(resolveSupportedFileType("audio/x-unknown", "notes.pdf"), null);
+});

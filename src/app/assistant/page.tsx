@@ -13,6 +13,7 @@ import {
   useVoiceRecorder,
 } from "@/components/voice/use-voice-recorder";
 import { consumeVoiceHandoff } from "@/lib/voice-handoff";
+import { resolveSupportedFileType } from "@/lib/document-file-types";
 import "../fieldguide-bucky.css";
 
 interface Message {
@@ -20,8 +21,11 @@ interface Message {
   content: string;
 }
 
+const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+// List explicit audio extensions alongside audio/* so iOS Files does not grey
+// out saved voice memos (.m4a, .mp3, .wav, .aac, etc.).
 const ACCEPTED_FILES =
-  "image/*,application/pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,audio/*,video/*";
+  "image/*,application/pdf,.doc,.docx,.xls,.xlsx,.odt,.ods,.odp,.csv,.txt,audio/*,.m4a,.mp3,.wav,.aac,.ogg,.flac,.aiff,.aif,.opus,.webm,video/*,.mp4,.mov";
 
 const STARTER_QUESTION_LIMIT = 3;
 const INTERACTION_COUNT_KEY = "breadloaf-bucky-completed-interactions";
@@ -55,6 +59,7 @@ export default function AssistantPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<File[]>([]);
+  const [sendingAudio, setSendingAudio] = useState(false);
   const [loading, setLoading] = useState(false);
   const [entryError, setEntryError] = useState<string | null>(null);
   const [copiedMessage, setCopiedMessage] = useState<number | null>(null);
@@ -147,6 +152,10 @@ export default function AssistantPage() {
     setMessages(newMessages);
     setInput("");
     setAttachments([]);
+    setEntryError(null);
+    setSendingAudio(
+      files.some((f) => Boolean(resolveSupportedFileType(f.type, f.name)?.startsWith("audio/")))
+    );
     setLoading(true);
 
     // Keep attachments available if no response arrives. Never retry
@@ -227,6 +236,7 @@ export default function AssistantPage() {
       }
     } finally {
       sendingRef.current = false;
+      setSendingAudio(false);
       setLoading(false);
     }
   };
@@ -440,7 +450,9 @@ export default function AssistantPage() {
               <span className="sr-only">Bucky is thinking</span>
               {messages[messages.length - 1]?.content.includes("📎") && (
                 <span>
-                  Processing your attachment...
+                  {sendingAudio
+                    ? "Uploading and transcribing your recording — keep this page open..."
+                    : "Processing your attachment..."}
                 </span>
               )}
             </div>
@@ -505,13 +517,20 @@ export default function AssistantPage() {
           )}
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-2">
-              {attachments.map((f, i) => (
+              {attachments.map((f, i) => {
+                const isAudioAttachment = Boolean(
+                  resolveSupportedFileType(f.type, f.name)?.startsWith("audio/")
+                );
+                const sizeMb = f.size >= 1024 * 1024
+                  ? ` (${(f.size / 1024 / 1024).toFixed(1)} MB)`
+                  : "";
+                return (
                 <span
                   key={`${f.name}-${i}`}
                   className="flex items-center gap-1.5 bg-green-50 border border-green-200 text-green-800 rounded-full pl-2.5 pr-1.5 py-1 text-xs font-medium"
                 >
-                  <FileText size={12} />
-                  <span className="max-w-[140px] truncate">{f.name}</span>
+                  {isAudioAttachment ? <Mic size={12} /> : <FileText size={12} />}
+                  <span className="max-w-[180px] truncate">{f.name}{sizeMb}</span>
                   <button
                     onClick={() =>
                       setAttachments((prev) => prev.filter((_, idx) => idx !== i))
@@ -522,7 +541,8 @@ export default function AssistantPage() {
                     <X size={12} />
                   </button>
                 </span>
-              ))}
+                );
+              })}
             </div>
           )}
           <div className="fg-bucky-composer-controls">
@@ -556,7 +576,28 @@ export default function AssistantPage() {
               onChange={(e) => {
                 const picked = Array.from(e.target.files || []);
                 if (picked.length > 0) {
-                  setAttachments((prev) => [...prev, ...picked]);
+                  const unsupported = picked.filter(
+                    (file) => !resolveSupportedFileType(file.type, file.name)
+                  );
+                  const supported = picked.filter((file) =>
+                    Boolean(resolveSupportedFileType(file.type, file.name))
+                  );
+                  const next = [...attachments, ...supported];
+                  const totalSize = next.reduce((sum, file) => sum + file.size, 0);
+
+                  if (unsupported.length > 0) {
+                    setEntryError(
+                      `Unsupported file type: ${unsupported.map((f) => f.name).join(", ")}. Supported audio formats include M4A, MP3, WAV, AAC, OGG, FLAC, AIFF, Opus, and WebM.`
+                    );
+                  } else if (next.length > 10 || totalSize > MAX_ATTACHMENT_BYTES) {
+                    setEntryError("Attach at most 10 files totalling 100 MB at a time.");
+                  } else {
+                    setEntryError(null);
+                  }
+
+                  if (supported.length > 0 && next.length <= 10 && totalSize <= MAX_ATTACHMENT_BYTES) {
+                    setAttachments(next);
+                  }
                 }
                 e.target.value = "";
               }}
@@ -565,8 +606,8 @@ export default function AssistantPage() {
               onClick={() => fileInputRef.current?.click()}
               disabled={loading || recorder.recording || recorder.starting}
               className="fg-bucky-composer-button fg-bucky-attach"
-              aria-label="Attach a document"
-              title="Attach a document"
+              aria-label="Attach a document or audio recording"
+              title="Attach a document or audio recording"
             >
               <Paperclip size={20} />
             </button>

@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   AI_SIZE_LIMIT,
   classifyHistoricalAnalysis,
+  exceedsInlineAnalysisLimit,
   isHistoricalAnalysisPlaceholder,
   meaningfulAnalysisContent,
   normalizeStoredAnalysis,
@@ -83,4 +84,16 @@ test("classifies historical content and each failure state", () => {
     }).state,
     "provider_error"
   );
+});
+
+test("large audio recordings and pre-transcribed files bypass the 15 MB inline limit", () => {
+  const fiftyEightMb = 58 * 1024 * 1024;
+  assert.equal(exceedsInlineAnalysisLimit(fiftyEightMb, "audio/mp4"), false);
+  assert.equal(exceedsInlineAnalysisLimit(fiftyEightMb, "audio/m4a"), false);
+  assert.equal(exceedsInlineAnalysisLimit(fiftyEightMb, "audio/mpeg"), false);
+  assert.equal(exceedsInlineAnalysisLimit(fiftyEightMb, "application/pdf"), false);
+  assert.equal(exceedsInlineAnalysisLimit(fiftyEightMb, "video/mp4", true), false);
+  assert.equal(exceedsInlineAnalysisLimit(fiftyEightMb, "video/mp4", false), true);
+  assert.equal(exceedsInlineAnalysisLimit(fiftyEightMb, "image/jpeg"), true);
+  assert.equal(exceedsInlineAnalysisLimit(AI_SIZE_LIMIT, "image/jpeg"), false);
 });

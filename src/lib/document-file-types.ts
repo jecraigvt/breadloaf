@@ -27,20 +27,28 @@ export const FILE_DROPZONE_ACCEPT: Record<string, string[]> = {
   "text/plain": [".txt"],
   "text/csv": [".csv"],
   "audio/mpeg": [".mp3"],
+  "audio/mp3": [".mp3"],
   "audio/wav": [".wav"],
+  "audio/x-wav": [".wav"],
   "audio/mp4": [".m4a"],
   "audio/x-m4a": [".m4a"],
+  "audio/m4a": [".m4a"],
+  "audio/aac": [".aac"],
+  "audio/ogg": [".ogg"],
+  "audio/flac": [".flac"],
+  "audio/aiff": [".aiff", ".aif"],
+  "audio/opus": [".opus"],
+  "audio/webm": [".webm"],
   "video/mp4": [".mp4"],
   "video/quicktime": [".mov"],
   "video/webm": [".webm"],
 };
 
 const ADDITIONAL_SERVER_TYPES = [
-  "audio/mp3",
-  "audio/x-wav",
-  "audio/m4a",
-  "audio/ogg",
-  "audio/webm",
+  "audio/x-aac",
+  "audio/x-flac",
+  "audio/x-aiff",
+  "audio/wave",
   "video/x-msvideo",
 ] as const;
 
@@ -65,8 +73,17 @@ const EXTENSION_TYPE_MAP: Record<string, string> = Object.fromEntries(
   )
 );
 Object.assign(EXTENSION_TYPE_MAP, {
-  avi: "video/x-msvideo",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
   ogg: "audio/ogg",
+  flac: "audio/flac",
+  aiff: "audio/aiff",
+  aif: "audio/aiff",
+  opus: "audio/opus",
+  avi: "video/x-msvideo",
+  webm: "video/webm",
 });
 
 export function normalizeMimeType(fileType: string): string {
@@ -96,13 +113,31 @@ export function resolveSupportedFileType(
   fileName: string
 ): string | null {
   const declared = normalizeMimeType(declaredType);
+  const extension = fileName.includes(".")
+    ? fileName.split(".").pop()?.toLowerCase() || ""
+    : "";
+
+  // Mobile browsers often tag M4A voice recordings as video/mp4 (same MP4 container).
+  if (declared === "video/mp4" && extension === "m4a") {
+    return "audio/mp4";
+  }
+
   if (SUPPORTED_UPLOAD_TYPES.has(declared) && isAnalyzableMimeType(declared)) {
     return declared;
   }
 
-  if (!declared || declared === "application/octet-stream") {
-    const extension = fileName.split(".").pop()?.toLowerCase() || "";
+  if (
+    !declared ||
+    declared === "application/octet-stream" ||
+    declared.startsWith("audio/")
+  ) {
+    if (declared.startsWith("audio/") && extension === "webm") {
+      return "audio/webm";
+    }
     const inferred = EXTENSION_TYPE_MAP[extension];
+    if (declared.startsWith("audio/") && inferred && !inferred.startsWith("audio/")) {
+      return null;
+    }
     return inferred && isAnalyzableMimeType(inferred) ? inferred : null;
   }
 

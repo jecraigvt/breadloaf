@@ -9,6 +9,7 @@ import { getCurrentActor } from "@/lib/actor";
 import { lockVerifiedActorForAccessChange } from "@/lib/access-policy";
 import { recordBuckyLedgerEntry } from "@/lib/bucky-ledger";
 import { indexMemory } from "@/lib/embeddings";
+import { resolveSupportedFileType } from "@/lib/document-file-types";
 import { fileDocumentFromBuffer, type FiledDocument } from "@/lib/file-document";
 import { storeFileBuffer } from "@/lib/file-storage";
 import { prisma } from "@/lib/prisma";
@@ -105,7 +106,8 @@ export async function POST(request: NextRequest) {
       const failed: string[] = [];
 
       for (const file of files) {
-        const isAudio = file.type.startsWith("audio/");
+        const resolvedType = resolveSupportedFileType(file.type, file.name);
+        const isAudio = Boolean(resolvedType?.startsWith("audio/"));
         try {
           const buffer = Buffer.from(await file.arrayBuffer());
 
@@ -161,7 +163,7 @@ export async function POST(request: NextRequest) {
             }, {
               buffer,
               fileName: file.name,
-              contentType: file.type || "audio/webm",
+              contentType: resolvedType || file.type || "audio/webm",
               actorName,
             });
 

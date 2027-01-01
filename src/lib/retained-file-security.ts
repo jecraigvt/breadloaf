@@ -11,7 +11,9 @@ const EXTENSIONS: Record<string, string> = {
   "application/vnd.oasis.opendocument.text": "odt", "application/vnd.oasis.opendocument.spreadsheet": "ods",
   "application/vnd.oasis.opendocument.presentation": "odp", "text/plain": "txt", "text/csv": "csv",
   "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/m4a": "m4a",
-  "audio/wav": "wav", "audio/x-wav": "wav", "audio/ogg": "ogg", "audio/webm": "webm",
+  "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/ogg": "ogg", "audio/webm": "webm",
+  "audio/aac": "aac", "audio/x-aac": "aac", "audio/flac": "flac", "audio/x-flac": "flac",
+  "audio/aiff": "aiff", "audio/x-aiff": "aiff", "audio/opus": "opus",
   "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm", "video/x-msvideo": "avi",
 };
 
@@ -63,7 +65,7 @@ export async function readTrustedRetainedFile(input: { filePath: string; fileNam
 export function retainedResponseType(declaredType: string): { fileType: string; inline: boolean } {
   const fileType = normalizeMimeType(declaredType);
   const inline = ["image/jpeg", "image/png", "image/webp", "image/heic", "application/pdf", "text/plain", "text/csv"].includes(fileType)
-    || /^audio\/(mpeg|mp3|mp4|x-m4a|m4a|wav|x-wav|ogg|webm)$/.test(fileType)
+    || /^audio\/(mpeg|mp3|mp4|x-m4a|m4a|wav|x-wav|wave|ogg|webm|aac|x-aac|flac|x-flac|aiff|x-aiff|opus)$/.test(fileType)
     || /^video\/(mp4|quicktime|webm|x-msvideo)$/.test(fileType);
   return { fileType: inline ? fileType : "application/octet-stream", inline };
 }

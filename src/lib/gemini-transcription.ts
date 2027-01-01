@@ -29,10 +29,22 @@ export function getGeminiClient(): GoogleGenAI {
 
 export function normalizeGeminiAudioMimeType(mimeType: string): string {
   const normalized = mimeType.split(";", 1)[0].trim().toLowerCase();
-  if (normalized === "audio/mp4" || normalized === "audio/x-m4a") {
-    return "audio/m4a";
+  switch (normalized) {
+    case "audio/mp4":
+    case "audio/x-m4a":
+      return "audio/m4a";
+    case "audio/x-wav":
+    case "audio/wave":
+      return "audio/wav";
+    case "audio/x-aac":
+      return "audio/aac";
+    case "audio/x-flac":
+      return "audio/flac";
+    case "audio/x-aiff":
+      return "audio/aiff";
+    default:
+      return normalized;
   }
-  return normalized;
 }
 
 export function extractGeminiTranscript(response: unknown): string {
@@ -64,7 +76,7 @@ export async function transcribeAudioBufferWithGemini(
   let uploadedFileName: string | undefined;
 
   try {
-    const uploadedFile = await withRetry(() =>
+    let uploadedFile = await withRetry(() =>
       ai.files.upload({
         file: audio,
         config: {
@@ -76,6 +88,23 @@ export async function transcribeAudioBufferWithGemini(
     uploadedFileName = uploadedFile.name;
     if (!uploadedFile.uri) {
       throw new Error("Gemini did not return a URI for the uploaded recording");
+    }
+
+    // Large recordings uploaded via the Files API may briefly remain in
+    // PROCESSING before Gemini accepts them for transcription.
+    const deadline = Date.now() + 60_000;
+    while (uploadedFile.state === "PROCESSING" && uploadedFileName && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      const fileNameToPoll = uploadedFileName;
+      uploadedFile = await withRetry(() => ai.files.get({ name: fileNameToPoll }));
+    }
+    if (uploadedFile.state === "FAILED") {
+      throw new Error(
+        uploadedFile.error?.message || "Gemini could not process the uploaded recording"
+      );
+    }
+    if (uploadedFile.state === "PROCESSING") {
+      throw new Error("Gemini took too long to prepare the uploaded recording");
     }
 
     const interaction = await withRetry(() =>

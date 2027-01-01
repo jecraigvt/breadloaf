@@ -223,15 +223,15 @@ export async function triageTextDocument(
   return requireParsed(response.output_parsed);
 }
 
-export async function processMediaFile(
-  base64Data: string,
+export async function processMediaBuffer(
+  buffer: Buffer,
   mimeType: string,
   existingCategories: CategoryOption[],
   fileName?: string,
   retainedTranscript?: string
 ): Promise<CategorizationResult> {
   const transcript = retainedTranscript ?? await transcribeMediaBuffer(
-    Buffer.from(base64Data, "base64"),
+    buffer,
     mimeType,
     fileName || "media"
   );
@@ -259,6 +259,17 @@ export async function processMediaFile(
     // extraction so the recording remains fully searchable.
     extractedText: transcript,
   };
+}
+
+export async function processMediaFile(
+  base64Data: string,
+  mimeType: string,
+  existingCategories: CategoryOption[],
+  fileName?: string,
+  retainedTranscript?: string
+): Promise<CategorizationResult> {
+  const buffer = retainedTranscript ? Buffer.alloc(0) : Buffer.from(base64Data, "base64");
+  return processMediaBuffer(buffer, mimeType, existingCategories, fileName, retainedTranscript);
 }
 
 export async function transcribeMediaBuffer(

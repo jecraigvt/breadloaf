@@ -1,7 +1,7 @@
 import {
   categorizeDocument,
   categorizeText,
-  processMediaFile,
+  processMediaBuffer,
   triageInlineDocument,
   triageTextDocument,
   type CategoryOption,
@@ -188,6 +188,21 @@ export function classifyHistoricalAnalysis(input: {
   };
 }
 
+export function exceedsInlineAnalysisLimit(
+  byteLength: number,
+  fileType: string,
+  hasTranscript = false
+): boolean {
+  const type = normalizedType(fileType);
+  if (byteLength <= AI_SIZE_LIMIT) return false;
+  // PDFs over 15 MB are sampled; audio uses Gemini Files API transcription
+  // (up to the 100 MB storage cap); pre-transcribed inputs only analyze text.
+  if (type === "application/pdf" || type.startsWith("audio/") || hasTranscript) {
+    return false;
+  }
+  return true;
+}
+
 export async function analyzeDocumentBuffer(input: {
   buffer: Buffer;
   fileName: string;
@@ -198,7 +213,7 @@ export async function analyzeDocumentBuffer(input: {
   const { buffer, fileName, categories } = input;
   const type = normalizedType(input.fileType);
 
-  if (buffer.length > AI_SIZE_LIMIT && type !== "application/pdf") {
+  if (exceedsInlineAnalysisLimit(buffer.length, type, Boolean(input.transcript?.trim()))) {
     return {
       state: "too_large",
       error: `File is ${(buffer.length / 1024 / 1024).toFixed(1)} MB; AI analysis is limited to 15 MB.`,
@@ -209,7 +224,7 @@ export async function analyzeDocumentBuffer(input: {
   try {
     let result: CategorizedDocument | null = null;
     if (type.startsWith("audio/") || type.startsWith("video/")) {
-      result = await processMediaFile(buffer.toString("base64"), type, categories, fileName, input.transcript);
+      result = await processMediaBuffer(buffer, type, categories, fileName, input.transcript);
     } else if (type === "application/pdf" && buffer.length > AI_SIZE_LIMIT) {
       const sample = await samplePdfPages(buffer, AI_SIZE_LIMIT);
       const sampleBase64 = sample.buffer.toString("base64");
