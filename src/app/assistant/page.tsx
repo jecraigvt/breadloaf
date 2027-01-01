@@ -179,9 +179,25 @@ export default function AssistantPage() {
       }
 
       if (!res.ok) {
-        // The server sends a human-readable reason.
-        const serverMessage = await res.text().catch(() => "");
-        throw new Error(serverMessage || "Failed to get response");
+        // The server sends a human-readable reason (plain text or JSON error).
+        const rawMessage = await res.text().catch(() => "");
+        let parsedMessage = rawMessage.trim();
+        if (parsedMessage.startsWith("{")) {
+          try {
+            const json = JSON.parse(parsedMessage) as { error?: unknown };
+            if (typeof json.error === "string" && json.error.trim()) {
+              parsedMessage = json.error.trim();
+            }
+          } catch {
+            // Fall back to the raw text below.
+          }
+        }
+        const looksLikeHtml = parsedMessage.startsWith("<");
+        const cleanMessage =
+          !parsedMessage || looksLikeHtml || parsedMessage === "Internal Server Error"
+            ? `Upload failed (${res.status}). Your file is still attached below so you can try again.`
+            : parsedMessage;
+        throw new Error(cleanMessage);
       }
 
       // Server accepted the turn — for attachments it has ALREADY filed them,
@@ -225,6 +241,7 @@ export default function AssistantPage() {
       if (!responseStarted) {
         // Put the text and attachments back so an irreplaceable voice memo
         // remains available. Retrying is an explicit user action.
+        setEntryError(serverMessage);
         setMessages([...messages, { role: "model", content: serverMessage }]);
         setInput(typedText);
         setAttachments(files);

@@ -57,6 +57,9 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   runtime: "nodejs",
-  // The chunk handler authenticates requests before streaming, without middleware's body buffering.
-  matcher: ["/((?!_next/static|favicon.ico|api/archive/imports/[^/]+/[^/]+/?$).*)"],
+  // Streaming/large-upload handlers authenticate requests directly before reading
+  // the body, avoiding Next.js Node middleware's body-stream buffering/locking.
+  matcher: [
+    "/((?!_next/static|favicon.ico|api/archive/imports/[^/]+/[^/]+/?$|api/assistant/?$|api/upload/?$).*)",
+  ],
 };

@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { requireDirectApiAccess } from "@/lib/direct-api-auth";
 import {
   chatWithAssistant,
   transcribeMediaBuffer,
@@ -71,6 +72,9 @@ function filedDocumentLine(document: FiledDocument, index: number): string {
 }
 
 export async function POST(request: NextRequest) {
+  const denied = await requireDirectApiAccess(request);
+  if (denied) return denied;
+
   // Tracked outside the try so a post-save chat failure never invites a
   // duplicate retry of a document or voice memory that is already durable.
   const filed: FiledDocument[] = [];
@@ -112,6 +116,9 @@ export async function POST(request: NextRequest) {
           const buffer = Buffer.from(await file.arrayBuffer());
 
           if (isAudio) {
+            console.log(
+              `[Assistant] Processing audio attachment: ${file.name} (${(buffer.length / 1024 / 1024).toFixed(1)} MB, ${resolvedType || file.type || "audio/webm"})`
+            );
             // Retention is unconditional and happens before either AI call. Task 9
             // triage still decides memory vs Document, never whether bytes survive.
             const processed = await processVoiceUpload({
@@ -175,6 +182,9 @@ export async function POST(request: NextRequest) {
               filePath: processed.storedFile.filePath,
               transcript: processed.transcript,
             });
+            console.log(
+              `[Assistant] Audio processed (${processed.route}): ${file.name} (${processed.transcript.length} chars)`
+            );
 
             if (processed.route === "quick_note") {
               const { memory, transcript, storedFile } = processed;

@@ -3,6 +3,8 @@ import { after, before, test } from "node:test";
 import { NextRequest } from "next/server";
 import { unstable_doesMiddlewareMatch } from "next/experimental/testing/server";
 import { POST as readChunk, PUT as sendChunk } from "../app/api/archive/imports/[id]/[fileId]/route";
+import { POST as postAssistant } from "../app/api/assistant/route";
+import { POST as postUpload } from "../app/api/upload/route";
 import { config, middleware } from "../middleware";
 
 const fixtureEnvironment: Record<string, string> = {
@@ -30,8 +32,26 @@ test("family roles and scan intake require family access", async () => {
     assert.equal(login.pathname, "/login");
     assert.equal(login.searchParams.get("from"), path);
   }
-  for (const path of ["/api/upload", "/api/bucky/jobs", "/api/documents/example/file"]) {
+  for (const path of ["/api/bucky/jobs", "/api/documents/example/file"]) {
     assert.equal((await middleware(new NextRequest(`http://localhost:3000${path}`))).status, 401);
+  }
+});
+
+test("large upload APIs bypass Node middleware body buffering while enforcing origin and family access", async () => {
+  for (const [path, handler] of [
+    ["/api/assistant", postAssistant],
+    ["/api/upload", postUpload],
+  ] as const) {
+    assert.equal(unstable_doesMiddlewareMatch({ config, url: path }), false);
+    assert.equal(unstable_doesMiddlewareMatch({ config, url: path + "/" }), false);
+    const request = (origin: string, site = "same-origin") =>
+      new NextRequest("http://localhost:3000" + path, {
+        method: "POST",
+        headers: { origin, "sec-fetch-site": site },
+      });
+    assert.equal((await handler(request("https://breadloaf.example.test"))).status, 401);
+    assert.equal((await handler(request("https://another.example.test"))).status, 403);
+    assert.equal((await handler(request("https://breadloaf.example.test", "cross-site"))).status, 403);
   }
 });
 

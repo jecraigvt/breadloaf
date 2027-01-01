@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { requireDirectApiAccess } from "@/lib/direct-api-auth";
 import { getCurrentActor } from "@/lib/actor";
 import { assertDocumentAccess, requestAccessContext, accessPolicyResponse } from "@/lib/access-policy";
 import { fileDocumentFromBuffer } from "@/lib/file-document";
@@ -6,6 +7,9 @@ import { STORED_FILE_SIZE_LIMIT } from "@/lib/file-storage";
 import { saveUploadedFile } from "@/lib/upload";
 
 export async function POST(request: NextRequest) {
+  const denied = await requireDirectApiAccess(request);
+  if (denied) return denied;
+
   try {
     const access = await requestAccessContext(request);
     const formData = await request.formData();
